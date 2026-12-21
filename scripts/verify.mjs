@@ -13,6 +13,9 @@
 //   7. Phase 3 reading progress, run against all three files: collapsed-button ring + toolbar bar in sync,
 //      window and container targets (listener moves on a target switch), non-scrollable / odd values,
 //      lazy-load easing (paused and playing), no idle animation frames, destroy() cleanup
+//   8. Phase 4, run against all three files: per-site auto-open pin ("Auto On" / "Auto Off" status),
+//      bookmarklet pin -> userscript unlock, close tap vs long press, auto-launch Silent Start / last used
+//      state, SPA navigation (pathname only, detached containers), history wrapper cleanup and chaining
 //
 // Usage: npm run verify   (Node built-ins + terser only)
 
@@ -230,6 +233,25 @@ class FakeDocument extends FakeEventTarget {
   }
 }
 
+// History methods live on the prototype like in a browser, so restoring them can be checked exactly
+class FakeHistory {
+  constructor(env) {
+    this._env = env;
+    this.state = null;
+  }
+  pushState(state, title, url) {
+    if (url === 'throw') throw new Error('pushState blocked (test)');
+    this._env.log.historyCalls++;
+    this._env.setUrl(url);
+    this.state = state;
+  }
+  replaceState(state, title, url) {
+    this._env.log.historyCalls++;
+    this._env.setUrl(url);
+    this.state = state;
+  }
+}
+
 function descendants(node) {
   const out = [];
   (function walk(n) {
@@ -250,7 +272,7 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
     rafs: new Map(), // Pending requestAnimationFrame callbacks; env.frame() runs them
     log: null
   };
-  env.log = { documentAccess: 0, listenersAdded: 0, mutations: 0, created: 0, shadowRoots: 0, dispatched: [], warnings: [], completionCalls: 0, storageWrites: 0 };
+  env.log = { documentAccess: 0, listenersAdded: 0, mutations: 0, created: 0, shadowRoots: 0, dispatched: [], warnings: [], completionCalls: 0, storageWrites: 0, historyCalls: 0 };
   env.document = new FakeDocument(env);
   env.log.mutations = 0; // <html><body> setup is not a mutation by the script under test
   if (stored !== undefined) env.store.set(STORAGE_KEY, stored);
@@ -270,12 +292,21 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
   };
   let clock = 1000;
   let nextTimer = 1;
+  const location = { pathname: '/', search: '', hash: '' };
+  // Like history.pushState(): a relative or absolute URL, resolved against the current one; null keeps it
+  env.setUrl = (url) => {
+    if (url === undefined || url === null) return;
+    const u = new URL(String(url), `https://example.test${location.pathname}${location.search}${location.hash}`);
+    Object.assign(location, { pathname: u.pathname, search: u.search, hash: u.hash });
+  };
 
   const sandbox = {
     innerWidth: 390,
     innerHeight: 844,
     pageYOffset: 0,
     navigator: {},
+    location,
+    history: new FakeHistory(env),
     performance: { now: () => (clock += 1) },
     console: { warn: (...a) => env.log.warnings.push(a.map(String).join(' ')), log() {}, error() {} },
     CustomEvent: FakeEvent,
@@ -334,6 +365,17 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
 
   env.windowTarget = windowTarget;
   env.sandbox = sandbox;
+  // Back / forward: the URL changes, then popstate fires on window
+  env.popTo = (url) => {
+    env.setUrl(url);
+    dispatch(env, windowTarget, 'popstate', { bubbles: false });
+  };
+  // A fragment navigation (anchor link): hashchange and popstate fire, the pathname stays
+  env.hashTo = (hash) => {
+    env.setUrl(hash);
+    dispatch(env, windowTarget, 'hashchange', { bubbles: false });
+    dispatch(env, windowTarget, 'popstate', { bubbles: false });
+  };
   env.context = vm.createContext(sandbox);
 
   // Total listeners currently attached anywhere (window, document, toolbar nodes)
@@ -439,6 +481,11 @@ function openToolbar(artifact, settings, setup) {
   const stored = JSON.stringify(Object.assign({
     v: 2, speed: 1, profile: 'normal', x: 100, y: 300, collapsed: false, layout: 'horizontal', autoOpen: true, hasCustomized: true
   }, settings));
+  return openStored(artifact, stored, setup);
+}
+
+// Same, with the raw stored record (undefined = a site never seen before)
+function openStored(artifact, stored, setup) {
   const env = createEnv({ stored });
   if (setup) setup(env);
   runIn(env, artifact.code, artifact.name);
@@ -459,6 +506,11 @@ function openToolbar(artifact, settings, setup) {
     grip: byClass('grip'),
     bar: byClass('bar'),
     wrap: byClass('wrap'),
+    pin: findButton(env, 'Auto-open on this site'),
+    close: findButton(env, 'Close'),
+    fab: byClass('fab'),
+    text: () => byClass('speed').textContent,
+    playing: () => byClass('wrap').classList.contains('is-playing'),
     speed: () => inst.getSettings().speed,
     pos: () => [inst.getSettings().x, inst.getSettings().y],
     writes: () => env.log.storageWrites,
@@ -498,6 +550,14 @@ const POINTERS = [
   { name: 'Apple Pencil', type: 'pen', click: true },
   { name: 'Apple Pencil, Safari sends no click', type: 'pen', click: false }
 ];
+
+// A complete tap: press, a short wait, release, and the click the browser sends (if it sends one)
+function tap(tb, node, kind, ms = 80) {
+  const p = press(tb, node, kind.type);
+  tb.env.advance(ms);
+  p.release();
+  if (kind.click) p.click();
+}
 
 const oneDecimal = (v) => Math.round(v * 10) / 10 === v;
 const stepsBetween = (from, to) => Math.round((to - from) * 10);
@@ -1303,7 +1363,8 @@ async function main() {
     const wrap = descendants(env.host().shadow).find((n) => n.classList.contains('wrap'));
     const classes = (n) => n.childNodes.map((c) => c.className);
     assertEqual(classes(wrap), ['bar', 'prog', 'fab'], 'toolbar children');
-    assertEqual(classes(wrap.childNodes[0]), ['grip', 'play', 'sep', 'seg', 'sep', 'step', 'speed', 'step', 'sep', 'layout', 'collapse', 'close'], 'bar children');
+    // Phase 4 adds the auto-open pin ('on': this site has autoOpen) before the layout button
+    assertEqual(classes(wrap.childNodes[0]), ['grip', 'play', 'sep', 'seg', 'sep', 'step', 'speed', 'step', 'sep', 'pin on', 'layout', 'collapse', 'close'], 'bar children');
     assertEqual(classes(wrap.childNodes[1]), ['pf ph', 'pf pv'], 'progress bar children');
     assertEqual(classes(wrap.childNodes[2]), ['i-play', 'i-pause', 'ring'], 'collapsed button children');
     assertEqual(wrap.childNodes[1].getAttribute('aria-hidden'), 'true', 'progress bar aria-hidden');
@@ -1620,6 +1681,700 @@ async function main() {
       }
     });
   }
+
+  section('11. Runtime: Phase 4 auto-open pin, close long press, auto-launch start, SPA navigation');
+  const PIN_LABEL = 'Auto-open on this site';
+  const statusTimers = (env) => [...env.timers.values()].filter((t) => t.ms === 1500).length;
+  const resyncTimers = (env) => [...env.timers.values()].filter((t) => t.ms === 250).length;
+  const ownMethod = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+  const guardAccepts = (raw) => {
+    const s = JSON.parse(raw);
+    return !!s && typeof s === 'object' && s.autoOpen === true && typeof s.hasCustomized === 'boolean';
+  };
+  // A pinned site the user never customized, as the pin writes it
+  const pinnedFresh = JSON.stringify({ v: 2, speed: 1, profile: 'normal', x: null, y: null, collapsed: false, layout: null, autoOpen: true, hasCustomized: false });
+  // Runs frames until the bottom-of-page "End" notice shows (or gives up)
+  const runToEnd = (tb) => {
+    for (let i = 0; i < 120 && tb.text() !== 'End'; i++) tb.env.frame();
+    assertEqual(tb.text(), 'End', 'End notice');
+    assert(!tb.playing(), 'still playing after End');
+  };
+  const fakeWakeLock = (env) => {
+    const wl = { requests: 0, sentinels: [] };
+    env.sandbox.navigator.wakeLock = {
+      request() {
+        wl.requests++;
+        const s = { released: false, release() { this.released = true; return Promise.resolve(); }, addEventListener() {} };
+        wl.sentinels.push(s);
+        return Promise.resolve(s);
+      }
+    };
+    return wl;
+  };
+  const flush = () => new Promise((r) => setImmediate(r));
+
+  // ---- structure / CSS ----
+  await check('Pin button: inline currentColor SVG (no emoji), aria-pressed + label + title, placed before the layout button', () => {
+    const env = createEnv({ stored: enabled });
+    runIn(env, source, SOURCE_FILE);
+    const pin = findButton(env, PIN_LABEL);
+    assertEqual([pin.getAttribute('type'), pin.getAttribute('title'), pin.getAttribute('aria-pressed')], ['button', PIN_LABEL, 'true'], '[type, title, aria-pressed]');
+    assert(pin.classList.contains('pin') && pin.classList.contains('on'), 'pin must have the "pin on" classes for an enabled site');
+    assertEqual(pin.textContent, '', 'pin text (no emoji)');
+    assertEqual(pin.childNodes.length, 1, 'pin children');
+    const svg = pin.childNodes[0];
+    assertEqual([svg.localName, svg.getAttribute('aria-hidden'), svg.getAttribute('viewBox')], ['svg', 'true', '0 0 24 24'], 'pin icon');
+    const path = svg.childNodes[0];
+    assertEqual([path.localName, path.getAttribute('stroke'), path.getAttribute('fill')], ['path', 'currentColor', 'none'], 'pin path');
+    assert(!/[^\x20-\x7E]/.test(path.getAttribute('d')), 'pin path must be ASCII');
+    const bar = pin.parentNode;
+    const i = bar.childNodes.indexOf(pin);
+    assertEqual([bar.childNodes[i - 1].className, bar.childNodes[i + 1].className], ['sep', 'layout'], 'pin neighbours');
+    assertEqual(findButton(env, 'Close').getAttribute('title'), 'Close (hold to turn off auto-open)', 'close title');
+  });
+  await check('"Auto On" / "Auto Off" keep the speed label box: nowrap, smaller text with a pinned line-height, after the vertical rule', () => {
+    const rules = cssRules(source);
+    const has = (sel, decl) => assert((rules.get(sel) || '').includes(decl), `CSS rule "${sel}" must contain "${decl}"`);
+    has('.speed', 'white-space: nowrap');
+    has('.speed', 'min-width: 56px');
+    has('.wrap .speed.msg', 'font-size: 12px');
+    has('.wrap .speed.msg', 'line-height: 14px');
+    has('.wrap.is-vertical .speed', 'font-size: 14px');
+    has('.pin', 'padding: 0');
+    has('.pin.on path', 'fill: currentColor');
+    const css = /const CSS = `([^`]*)`;/.exec(source)[1];
+    // Same specificity (0,3,0): the .msg rule wins in the vertical layout only because it comes later
+    assert(css.indexOf('.wrap .speed.msg') > css.indexOf('.wrap.is-vertical .speed {'), '.wrap .speed.msg must follow .wrap.is-vertical .speed');
+    // Rough width of "Auto Off" in 12px semibold (SF Pro advance widths, em): must fit the 56px label
+    const em = { A: 0.66, u: 0.58, t: 0.36, o: 0.6, ' ': 0.27, O: 0.76, f: 0.33, n: 0.58 };
+    for (const msg of ['Auto On', 'Auto Off']) {
+      const w = [...msg].reduce((sum, c) => sum + em[c], 0) * 12;
+      assert(w < 50, `"${msg}" is about ${w.toFixed(1)}px wide, too close to the 56px speed label`);
+    }
+  });
+
+  for (const a of artifacts) {
+    // ---- pin toggle ----
+    await check(`${a.name}: Pin toggles autoOpen (finger, mouse, Apple Pencil, no double firing) with aria-pressed and "Auto On" / "Auto Off" for ~1.5 s`, () => {
+      for (const kind of POINTERS) {
+        // Manual files: a site never seen before. Userscript: a pinned site the user customized.
+        const fresh = a.mode === 'manual';
+        const tb = fresh ? openStored(a, undefined) : openToolbar(a);
+        const start = tb.inst.getSettings();
+        const customized = start.hasCustomized;
+        assertEqual([start.autoOpen, customized], fresh ? [false, false] : [true, true], `${kind.name}: start [autoOpen, hasCustomized]`);
+        let on = start.autoOpen;
+        for (let n = 1; n <= 2; n++) {
+          tap(tb, tb.pin, kind);
+          on = !on;
+          const msg = on ? 'Auto On' : 'Auto Off';
+          const saved = tb.env.saved();
+          assertEqual([tb.inst.getSettings().autoOpen, saved.autoOpen], [on, on], `${kind.name}: tap ${n} [autoOpen, saved autoOpen]`);
+          assertEqual([saved.hasCustomized, tb.inst.getSettings().hasCustomized], [customized, customized], `${kind.name}: tap ${n} hasCustomized`);
+          assertEqual(tb.writes(), n, `${kind.name}: tap ${n} storage writes`);
+          assertEqual(tb.pin.getAttribute('aria-pressed'), String(on), `${kind.name}: tap ${n} aria-pressed`);
+          assertEqual(tb.pin.classList.contains('on'), on, `${kind.name}: tap ${n} active class`);
+          assertEqual([tb.text(), tb.label.classList.contains('msg')], [msg, true], `${kind.name}: tap ${n} [label, msg class]`);
+          if (fresh) {
+            // A site that is not customized stores the defaults (plus autoOpen), not the computed position
+            assertEqual([saved.speed, saved.profile, saved.x, saved.y, saved.collapsed, saved.layout], [1, 'normal', null, null, false, null], `${kind.name}: saved defaults`);
+          }
+          tb.env.advance(1400);
+          assertEqual(tb.text(), msg, `${kind.name}: tap ${n} label after 1.4 s`);
+          tb.env.advance(150);
+          assertEqual([tb.text(), tb.label.classList.contains('msg')], ['1.0x', false], `${kind.name}: tap ${n} label after 1.55 s`);
+        }
+        assertEqual(tb.env.log.warnings, [], `${kind.name}: warnings`);
+      }
+    });
+
+    await check(`${a.name}: a speed change (+, -, preset, hold, scrub start) cancels the status at once`, () => {
+      for (const how of ['+', '-', 'preset', 'hold', 'scrub']) {
+        const tb = openToolbar(a);
+        tap(tb, tb.pin, POINTERS[0]);
+        assertEqual(tb.text(), 'Auto Off', `${how}: status`);
+        assertEqual(statusTimers(tb.env), 1, `${how}: status timers`);
+        let expected;
+        if (how === '+' || how === '-') {
+          tap(tb, how === '+' ? tb.plus : tb.minus, POINTERS[0]);
+          expected = how === '+' ? '1.1x' : '0.9x';
+        } else if (how === 'preset') {
+          click(tb.env, 'Fast (2.0x)');
+          expected = '2.0x';
+        } else if (how === 'hold') {
+          const p = press(tb, tb.minus, 'touch');
+          tb.env.advance(360);
+          assertEqual(tb.text(), '0.9x', 'hold: label while holding');
+          p.release();
+          p.click();
+          expected = '0.9x';
+        } else {
+          // Past the 6 px deadzone but short of one 15 px step: scrubbing started, the speed is still 1.0x
+          const p = press(tb, tb.label, 'touch', 60, 20);
+          p.move(70, 20);
+          assertEqual([tb.speed(), tb.text()], [1, '1.0x'], 'scrub: [speed, label] once scrubbing started');
+          p.release();
+          expected = '1.0x';
+        }
+        assertEqual([tb.text(), tb.label.classList.contains('msg')], [expected, false], `${how}: [label, msg class] right after`);
+        assertEqual(statusTimers(tb.env), 0, `${how}: status timer not cancelled`);
+        tb.env.advance(2000);
+        assertEqual(tb.text(), expected, `${how}: label later`);
+        assertEqual(tb.inst.getSettings().autoOpen, false, `${how}: autoOpen`);
+      }
+    });
+
+    await check(`${a.name}: status vs "End": each replaces the other and the label always returns to the speed`, () => {
+      let tb = openToolbar(a, {}, (env) => windowPage(env, { top: 5000 }));
+      tb.inst.toggle();
+      runToEnd(tb);
+      tap(tb, tb.pin, POINTERS[0]);
+      assertEqual([tb.text(), tb.label.classList.contains('msg')], ['Auto Off', true], 'status over End');
+      tb.env.advance(1600);
+      assertEqual([tb.text(), tb.label.classList.contains('msg')], ['1.0x', false], 'label after the status (not End again)');
+
+      tb = openToolbar(a, {}, (env) => windowPage(env, { top: 5000 }));
+      tap(tb, tb.pin, POINTERS[0]);
+      tb.inst.toggle(); // play clears the status (like it clears End)
+      assertEqual([tb.text(), tb.label.classList.contains('msg')], ['1.0x', false], 'label after play');
+      runToEnd(tb);
+      assert(!tb.label.classList.contains('msg'), 'End must keep the regular label style');
+      tb.env.advance(1900);
+      assertEqual(tb.text(), '1.0x', 'label after End');
+      assertEqual(tb.env.log.warnings, [], 'warnings');
+    });
+
+    await check(`${a.name}: toggling Pin resets the inactivity dim timer`, () => {
+      const tb = openToolbar(a);
+      tb.env.advance(3000);
+      assert(!tb.wrap.classList.contains('dim'), 'dimmed too early');
+      tap(tb, tb.pin, POINTERS[3]); // Apple Pencil without a click
+      tb.env.advance(3300);
+      assert(!tb.wrap.classList.contains('dim'), 'dim timer was not reset by the pin');
+      tb.env.advance(400);
+      assert(tb.wrap.classList.contains('dim'), 'not dimmed after 3.5 s idle');
+    });
+
+    await check(`${a.name}: a vertical bar taller than the screen shows the horizontal bar instead (nothing clipped), without saving`, () => {
+      const tb = openToolbar(a, { layout: 'vertical' });
+      const { env } = tb;
+      const vertical = () => tb.wrap.classList.contains('is-vertical');
+      assert(vertical(), 'expected the vertical layout');
+      tb.bar.scrollHeight = 900; // taller than innerHeight 844 - 2 * 8 px edges
+      tb.fire(env.windowTarget, 'resize', { bubbles: false });
+      assert(!vertical(), 'vertical bar kept although it does not fit');
+      assertEqual(findButton(env, 'Switch to vertical layout').getAttribute('aria-label'), 'Switch to vertical layout', 'layout button label');
+      // The speed label scrubs along the bar that is shown: right = faster
+      const p = press(tb, tb.label, 'touch', 60, 20);
+      p.move(105, 20);
+      p.release();
+      assertEqual(tb.speed(), 1.3, 'scrub axis in the fallback');
+      const writes = tb.writes();
+      tb.bar.scrollHeight = 500;
+      env.advance(500); // past the click suppression that follows a scrub
+      tb.fire(env.windowTarget, 'resize', { bubbles: false });
+      assert(vertical(), 'vertical layout not restored once it fits');
+      // Collapsed: nothing to measure; expanding measures again
+      click(env, 'Collapse');
+      tb.bar.scrollHeight = 900;
+      click(env, 'Paused, Expand controls');
+      assert(!vertical(), 'expanding into a bar that does not fit');
+      assertEqual([tb.inst.getSettings().layout, tb.env.saved().layout, tb.writes()], ['vertical', 'vertical', writes + 2], '[layout, saved layout, writes] (only collapse / expand saved)');
+    });
+
+    // ---- close: short tap vs long press ----
+    await check(`${a.name}: a short tap on close closes this page only, autoOpen / hasCustomized untouched (finger, mouse, Apple Pencil)`, () => {
+      for (const kind of POINTERS) {
+        const tb = openToolbar(a);
+        const before = tb.env.store.get(STORAGE_KEY);
+        tap(tb, tb.close, kind, 200);
+        assert(!tb.env.host() && !(INSTANCE_KEY in tb.env.sandbox), `${kind.name}: toolbar not closed`);
+        assertEqual([tb.writes(), tb.env.store.get(STORAGE_KEY)], [0, before], `${kind.name}: [writes, stored record]`);
+        assertEqual([tb.env.timers.size, tb.env.activeListeners(), tb.env.rafs.size], [0, 0, 0], `${kind.name}: [timers, listeners, frames]`);
+        assertEqual(tb.env.log.warnings, [], `${kind.name}: warnings`);
+      }
+    });
+
+    await check(`${a.name}: a ~650 ms long press on close turns autoOpen off, pauses, shows "Auto Off", swallows the release and closes after ~650 ms`, () => {
+      for (const kind of POINTERS) {
+        const tb = openToolbar(a, {}, (env) => windowPage(env));
+        tb.inst.toggle();
+        for (let i = 0; i < 5; i++) tb.env.frame();
+        assert(tb.playing() && tb.env.sandbox.pageYOffset > 0, `${kind.name}: not playing`);
+        const p = press(tb, tb.close, kind.type);
+        tb.env.advance(620);
+        assert(tb.env.host() && tb.playing(), `${kind.name}: fired too early`);
+        assertEqual([tb.writes(), tb.inst.getSettings().autoOpen], [0, true], `${kind.name}: [writes, autoOpen] before 650 ms`);
+        tb.env.advance(40);
+        assert(tb.env.host(), `${kind.name}: closed without the confirmation window`);
+        assert(!tb.playing(), `${kind.name}: still playing`);
+        const saved = tb.env.saved();
+        assertEqual([saved.autoOpen, saved.hasCustomized, tb.writes()], [false, true, 1], `${kind.name}: saved [autoOpen, hasCustomized], writes`);
+        assertEqual([tb.text(), tb.label.classList.contains('msg')], ['Auto Off', true], `${kind.name}: [label, msg class]`);
+        assertEqual(tb.pin.getAttribute('aria-pressed'), 'false', `${kind.name}: pin aria-pressed`);
+        assert(!tb.wrap.classList.contains('dim'), `${kind.name}: dimmed`);
+        p.release();
+        if (kind.click) p.click();
+        assert(tb.env.host(), `${kind.name}: the release closed at once (click not swallowed)`);
+        tb.env.advance(560);
+        assert(tb.env.host(), `${kind.name}: closed before ~650 ms`);
+        tb.env.advance(120);
+        assert(!tb.env.host() && !(INSTANCE_KEY in tb.env.sandbox), `${kind.name}: not closed after the confirmation window`);
+        assertEqual([tb.env.timers.size, tb.env.activeListeners(), tb.env.rafs.size, tb.writes()], [0, 0, 0, 1], `${kind.name}: [timers, listeners, frames, writes] after closing`);
+        assertEqual(tb.env.log.warnings, [], `${kind.name}: warnings`);
+      }
+    });
+
+    await check(`${a.name}: long press when autoOpen is already off still confirms "Auto Off" and closes, without marking the site customized`, () => {
+      // Manual files: a fresh site that was pinned (hasCustomized false). Userscript: a customized site.
+      const tb = a.mode === 'manual' ? openStored(a, undefined) : openToolbar(a);
+      const customized = tb.inst.getSettings().hasCustomized;
+      if (a.mode === 'manual') {
+        tap(tb, tb.pin, POINTERS[0]); // on
+        tb.env.advance(1600);
+      }
+      tap(tb, tb.pin, POINTERS[0]); // off
+      tb.env.advance(1600);
+      assertEqual([tb.inst.getSettings().autoOpen, tb.text()], [false, '1.0x'], '[autoOpen, label] before the long press');
+      const writes = tb.writes();
+      const p = press(tb, tb.close, 'touch');
+      tb.env.advance(660);
+      assertEqual(tb.text(), 'Auto Off', 'label');
+      const saved = tb.env.saved();
+      assertEqual([saved.autoOpen, saved.hasCustomized, tb.writes()], [false, customized, writes + 1], 'saved [autoOpen, hasCustomized], writes');
+      p.release();
+      p.click();
+      tb.env.advance(700);
+      assert(!tb.env.host(), 'not closed');
+      assertEqual(tb.env.timers.size, 0, 'timers');
+    });
+
+    await check(`${a.name}: the long press is dropped by moving > 10 px, leaving the button (mouse), release, cancel, lost capture or a hidden page`, () => {
+      for (const how of ['move 15 px', 'mouse leaves', 'release', 'pointercancel', 'lostpointercapture', 'window pointerup', 'page hidden']) {
+        const tb = openToolbar(a);
+        const p = press(tb, tb.close, how === 'mouse leaves' ? 'mouse' : 'touch', 60, 20);
+        tb.env.advance(300);
+        const ev = { pointerId: p.id, pointerType: 'touch', clientX: 60, clientY: 20 };
+        if (how === 'move 15 px') p.move(75, 20);
+        else if (how === 'mouse leaves') tb.fire(tb.close, 'pointerout', Object.assign({}, ev, { pointerType: 'mouse' }));
+        else if (how === 'release') p.release();
+        else if (how === 'window pointerup') tb.fire(tb.env.windowTarget, 'pointerup', Object.assign({}, ev, { clientX: 300, clientY: 700 }));
+        else if (how === 'page hidden') {
+          tb.env.document.hidden = true;
+          tb.fire(tb.env.document, 'visibilitychange', { bubbles: false });
+          tb.env.document.hidden = false;
+        } else tb.fire(tb.close, how, ev);
+        tb.env.advance(1500);
+        assert(tb.env.host(), `${how}: toolbar closed`);
+        assertEqual([tb.writes(), tb.inst.getSettings().autoOpen, tb.text()], [0, true, '1.0x'], `${how}: [writes, autoOpen, label]`);
+        if (how !== 'release') p.release(); // no click: the toolbar stays open
+        assert(tb.env.host(), `${how}: closed on release`);
+        tb.inst.destroy();
+        assertEqual(tb.env.timers.size, 0, `${how}: timers`);
+      }
+      // Jitter within 10 px still fires
+      const tb = openToolbar(a);
+      const p = press(tb, tb.close, 'pen', 60, 20);
+      tb.env.advance(300);
+      p.move(66, 26);
+      tb.env.advance(400);
+      assertEqual([tb.inst.getSettings().autoOpen, tb.text()], [false, 'Auto Off'], 'jitter: [autoOpen, label]');
+      p.release();
+      tb.env.advance(700);
+      assert(!tb.env.host(), 'jitter: not closed');
+    });
+
+    await check(`${a.name}: tapping close again during the confirmation window closes at once; destroy() mid-press leaves nothing behind`, () => {
+      for (const kind of POINTERS) {
+        const tb = openToolbar(a);
+        const p = press(tb, tb.close, kind.type);
+        tb.env.advance(660);
+        p.release(); // Safari may send no click after a long press
+        tb.env.advance(100);
+        assert(tb.env.host(), `${kind.name}: closed too early`);
+        tap(tb, tb.close, kind, 60);
+        assert(!tb.env.host(), `${kind.name}: the second tap did not close at once`);
+        assertEqual([tb.env.timers.size, tb.writes(), tb.env.saved().autoOpen], [0, 1, false], `${kind.name}: [timers, writes, saved autoOpen]`);
+      }
+      const tb = openToolbar(a);
+      const p = press(tb, tb.close, 'touch');
+      tb.env.advance(300);
+      tb.inst.destroy();
+      assertEqual([tb.env.timers.size, tb.env.activeListeners(), tb.writes()], [0, 0, 0], '[timers, listeners, writes] after destroy mid-press');
+      tb.env.advance(2000);
+      p.release();
+      p.click();
+      assertEqual([tb.writes(), tb.inst.getSettings().autoOpen], [0, true], '[writes, autoOpen] after a late release');
+      assertEqual(tb.env.log.warnings, [], 'warnings');
+    });
+  }
+
+  // ---- bookmarklet pin -> userscript ----
+  for (const a of manualArtifacts) {
+    await check(`${a.name} -> ${USERSCRIPT_FILE}: pinning a fresh site unlocks the userscript on the next load (Silent Start); unpinning locks it again`, () => {
+      const env = createEnv({ completion: true });
+      runIn(env, a.code, a.name);
+      click(env, PIN_LABEL);
+      const record = env.store.get(STORAGE_KEY);
+      const saved = JSON.parse(record);
+      assertEqual([saved.autoOpen, saved.hasCustomized], [true, false], 'pinned record [autoOpen, hasCustomized]');
+      assert(guardAccepts(record), 'the userscript guard rejects the pinned record');
+
+      const next = createEnv({ stored: record, completion: true });
+      runIn(next, userscript, USERSCRIPT_FILE);
+      assert(next.host(), 'the userscript did not open on the pinned site');
+      const wrap = descendants(next.host().shadow).find((n) => n.classList.contains('wrap'));
+      assertEqual(next.instance().launchMode, 'auto', 'launchMode');
+      assert(wrap.classList.contains('collapsed') && wrap.classList.contains('dim') && !wrap.classList.contains('is-playing'), 'expected Silent Start: collapsed, dimmed, paused');
+      assertEqual([next.log.storageWrites, next.store.get(STORAGE_KEY), next.log.completionCalls], [0, record, 0], '[writes, stored record, completion() calls]');
+
+      click(env, PIN_LABEL); // unpin
+      const off = env.store.get(STORAGE_KEY);
+      assert(!guardAccepts(off), 'the guard still accepts the unpinned record');
+      const third = createEnv({ stored: off });
+      runIn(third, userscript, USERSCRIPT_FILE);
+      assertEqual([third.log.documentAccess, third.log.listenersAdded, !!third.host()], [0, 0, false], '[document accesses, listeners, toolbar] after unpinning');
+    });
+  }
+
+  // ---- auto launch start rules ----
+  await check(`${USERSCRIPT_FILE}: Silent Start (hasCustomized false) opens collapsed, dimmed and paused, and writes nothing until the user interacts`, () => {
+    for (const stored of [pinnedFresh, JSON.stringify(Object.assign(JSON.parse(pinnedFresh), { speed: 2, profile: 'fast' }))]) {
+      const tb = openStored({ name: USERSCRIPT_FILE, code: userscript }, stored, (env) => windowPage(env));
+      const { env } = tb;
+      assert(tb.wrap.classList.contains('collapsed') && tb.wrap.classList.contains('dim'), 'expected collapsed + dim');
+      assert(!tb.playing(), 'playing on load');
+      const s = tb.inst.getSettings();
+      assertEqual([s.hasCustomized, s.autoOpen, s.collapsed, s.speed], [false, true, true, JSON.parse(stored).speed], 'settings [hasCustomized, autoOpen, collapsed, speed]');
+      assert(Number.isFinite(s.x) && Number.isFinite(s.y), 'collapsed button has no position');
+      for (let i = 0; i < 30; i++) env.frame();
+      env.advance(10000);
+      tb.fire(env.windowTarget, 'resize', { bubbles: false });
+      env.advance(1000);
+      env.frame();
+      assertEqual([env.sandbox.pageYOffset, env.rafs.size, tb.writes(), env.store.get(STORAGE_KEY)], [0, 0, 0, stored], '[scroll, frames, writes, stored] while idle');
+      assert(tb.wrap.classList.contains('dim'), 'undimmed without an interaction');
+      // Expanding is the first interaction: the site is now customized, and the toolbar wakes up
+      tap(tb, tb.fab, POINTERS[0]);
+      assert(!tb.wrap.classList.contains('collapsed') && !tb.wrap.classList.contains('dim'), 'expected expanded + undimmed');
+      const saved = env.saved();
+      assertEqual([saved.collapsed, saved.hasCustomized, saved.autoOpen, tb.writes()], [false, true, true, 1], 'saved [collapsed, hasCustomized, autoOpen], writes');
+      assert(!tb.playing(), 'expanding started playback');
+    }
+    // Dragging the collapsed button is an interaction too: next time it opens there (last used state)
+    const tb = openStored({ name: USERSCRIPT_FILE, code: userscript }, pinnedFresh);
+    const p = press(tb, tb.fab, 'touch', 20, 20);
+    p.move(80, 0);
+    p.release();
+    const saved = tb.env.saved();
+    assertEqual([saved.collapsed, saved.hasCustomized, typeof saved.x, typeof saved.y], [true, true, 'number', 'number'], 'saved after a drag [collapsed, hasCustomized, x, y]');
+  });
+  await check(`${USERSCRIPT_FILE}: hasCustomized true opens in the last used state (collapsed / layout / position / speed), always paused`, () => {
+    const cases = [
+      { collapsed: true, layout: 'vertical', x: 40, y: 50, speed: 2.5, profile: null },
+      { collapsed: false, layout: 'vertical', x: 30, y: 70, speed: 0.5, profile: 'slow' },
+      { collapsed: false, layout: 'horizontal', x: 12, y: 34, speed: 2, profile: 'fast' }
+    ];
+    for (const c of cases) {
+      const tb = openToolbar({ name: USERSCRIPT_FILE, code: userscript }, c, (env) => windowPage(env));
+      const s = tb.inst.getSettings();
+      assertEqual([s.collapsed, s.layout, s.x, s.y, s.speed, s.profile, s.hasCustomized], [c.collapsed, c.layout, c.x, c.y, c.speed, c.profile, true], 'loaded settings');
+      assertEqual([tb.wrap.classList.contains('collapsed'), tb.wrap.classList.contains('is-vertical')], [c.collapsed, c.layout === 'vertical'], '[collapsed, vertical] classes');
+      assert(!tb.wrap.classList.contains('dim'), 'a customized site must not open dimmed');
+      assertEqual(tb.text(), c.speed.toFixed(1) + 'x', 'speed label');
+      for (let i = 0; i < 20; i++) tb.env.frame();
+      assertEqual([tb.playing(), tb.env.sandbox.pageYOffset, tb.env.rafs.size, tb.writes()], [false, 0, 0, 0], '[playing, scroll, frames, writes]');
+    }
+  });
+  for (const a of manualArtifacts) {
+    await check(`${a.name}: a manual launch on a pinned, not customized site opens the full toolbar as before (no Silent Start)`, () => {
+      const env = createEnv({ stored: pinnedFresh, completion: true });
+      runIn(env, a.code, a.name);
+      const wrap = descendants(env.host().shadow).find((n) => n.classList.contains('wrap'));
+      assert(!wrap.classList.contains('collapsed') && !wrap.classList.contains('dim'), 'manual launch must open expanded and undimmed');
+      assertEqual([env.instance().launchMode, env.log.completionCalls, env.log.storageWrites], ['manual', 1, 0], '[launchMode, completion() calls, writes]');
+      assertEqual(findButton(env, PIN_LABEL).getAttribute('aria-pressed'), 'true', 'pin aria-pressed');
+    });
+  }
+
+  for (const a of artifacts) {
+    // ---- SPA navigation ----
+    await check(`${a.name}: a pathname change (pushState, replaceState, popstate, or unseen by the hooks) pauses, releases the wake lock and keeps the toolbar settings`, async () => {
+      const ways = ['pushState', 'replaceState', 'popstate', 'page world, while playing', 'page world, while paused'];
+      for (const how of ways) {
+        const tb = openToolbar(a, { speed: 2, profile: 'fast', layout: 'vertical', x: 40, y: 60 }, (env) => {
+          windowPage(env);
+          env.setUrl('/read/chapter-1?lang=en');
+        });
+        const { env } = tb;
+        const wl = fakeWakeLock(env);
+        const host = env.host();
+        const before = JSON.stringify(tb.inst.getSettings());
+        if (how !== 'page world, while paused') {
+          tb.inst.toggle();
+          for (let i = 0; i < 10; i++) env.frame();
+          await flush();
+          assert(tb.playing() && env.sandbox.pageYOffset > 0 && wl.requests === 1 && !wl.sentinels[0].released, `${how}: not playing with a wake lock`);
+        }
+        // The next chapter is in place at the top
+        env.document.documentElement.scrollHeight = 9844;
+        env.sandbox.pageYOffset = 0;
+        const H = env.sandbox.history;
+        if (how === 'pushState') H.pushState({ n: 2 }, '', '/read/chapter-2');
+        else if (how === 'replaceState') H.replaceState(null, '', '/read/chapter-2?lang=en');
+        else if (how === 'popstate') env.popTo('/read/chapter-0');
+        else {
+          // The page's own pushState in another JS world (userscript isolated world): only the URL changes
+          env.setUrl('/read/chapter-2');
+          if (how === 'page world, while paused') scrollWindow(env);
+          env.frame();
+        }
+        assert(!tb.playing(), `${how}: still playing`);
+        assertEqual(resyncTimers(env), 1, `${how}: navigation not handled (no re-sync scheduled)`);
+        if (wl.sentinels.length) assert(wl.sentinels[0].released, `${how}: wake lock not released`);
+        env.frame();
+        assertEqual([progressOf(env), env.rafs.size], [0, 0], `${how}: [progress, frames] on the new page`);
+        env.advance(300);
+        env.frame();
+        assertEqual([progressOf(env), env.rafs.size], [0, 0], `${how}: [progress, frames] after the re-sync`);
+        assertEqual(JSON.stringify(tb.inst.getSettings()), before, `${how}: settings changed`);
+        assert(env.host() === host && host.isConnected, `${how}: toolbar replaced or closed`);
+        assertEqual([tb.writes(), tb.wrap.classList.contains('is-vertical'), tb.text()], [0, true, '2.0x'], `${how}: [writes, vertical, label]`);
+        // Playing again on the new page works normally
+        tb.inst.toggle();
+        for (let i = 0; i < 60; i++) env.frame();
+        assert(tb.playing() && env.sandbox.pageYOffset > 0, `${how}: cannot play on the new page`);
+        tb.inst.toggle();
+        assertEqual(env.log.warnings, [], `${how}: warnings`);
+      }
+    });
+
+    await check(`${a.name}: navigation clears "End" and the progress smoothing tail (pushState before or after the DOM swap)`, () => {
+      for (const order of ['DOM swap with a scroll event', 'DOM swap 100 ms later, no scroll event']) {
+        const tb = openToolbar(a, {}, (env) => windowPage(env, { top: 5000 }));
+        const { env } = tb;
+        const html = env.document.documentElement;
+        tb.inst.toggle();
+        runToEnd(tb);
+        assertEqual(progressOf(env), 1, `${order}: progress at the end`);
+        env.sandbox.history.pushState(null, '', '/chapter-2');
+        assertEqual([tb.text(), tb.label.classList.contains('msg')], ['1.0x', false], `${order}: label after navigating`);
+        // The new chapter is longer and the page keeps its scroll offset: raw ratio 0.5, no easing down from 1
+        if (order === 'DOM swap with a scroll event') {
+          html.scrollHeight = 10844;
+          scrollWindow(env);
+          env.frame();
+        } else {
+          env.frame(); // still the old DOM
+          env.advance(100);
+          html.scrollHeight = 10844;
+          env.advance(200); // the re-sync
+          env.frame();
+        }
+        assertEqual([progressOf(env), env.rafs.size], [0.5, 0], `${order}: [progress, frames]`);
+        // Not at the bottom any more: playing again does not stop at once
+        tb.inst.toggle();
+        for (let i = 0; i < 60; i++) env.frame();
+        assert(tb.playing() && tb.text() === '1.0x', `${order}: stopped right after playing on the new page`);
+        tb.inst.toggle();
+      }
+    });
+
+    await check(`${a.name}: a navigation the history hooks could not see never undoes the next Play`, () => {
+      for (const how of ['api toggle', 'Play click (no pointerdown)', 'Play tap']) {
+        const tb = openToolbar(a, {}, (env) => windowPage(env));
+        const { env } = tb;
+        env.setUrl('/elsewhere'); // the page's own pushState in another JS world
+        if (how === 'api toggle') tb.inst.toggle();
+        else if (how === 'Play tap') tap(tb, findButton(env, 'Play'), POINTERS[0]);
+        else click(env, 'Play');
+        for (let i = 0; i < 30; i++) env.frame();
+        assert(tb.playing() && env.sandbox.pageYOffset > 0, `${how}: playback was undone by a late navigation check`);
+        tb.inst.toggle();
+      }
+    });
+
+    await check(`${a.name}: #hash-only and ?query-only updates never pause or reset`, () => {
+      const tb = openToolbar(a, {}, (env) => {
+        windowPage(env);
+        env.setUrl('/novel/12');
+      });
+      const { env } = tb;
+      const H = env.sandbox.history;
+      tb.inst.toggle();
+      for (let i = 0; i < 10; i++) env.frame();
+      const steps = [
+        () => H.pushState(null, '', '#panel-14'),
+        () => H.replaceState(null, '', '?page=5'),
+        () => H.pushState({}, '', '/novel/12?page=6#p3'),
+        () => H.replaceState({ y: 1 }, ''),
+        () => H.pushState(null, '', 'https://example.test/novel/12?page=7'),
+        () => env.hashTo('#panel-15'),
+        () => env.popTo('?page=4')
+      ];
+      for (const [i, step] of steps.entries()) {
+        const y0 = env.sandbox.pageYOffset;
+        step();
+        for (let f = 0; f < 5; f++) env.frame();
+        assert(tb.playing() && env.rafs.size === 1, `step ${i}: playback interrupted`);
+        assert(env.sandbox.pageYOffset > y0, `step ${i}: scrolling stopped`);
+        assertEqual(resyncTimers(env), 0, `step ${i}: re-sync scheduled`);
+      }
+      assertEqual(env.sandbox.location.pathname, '/novel/12', 'pathname');
+      tb.inst.toggle();
+      // While paused, a status message is not cleared by a hash change either
+      tap(tb, tb.pin, POINTERS[0]);
+      env.hashTo('#panel-16');
+      assertEqual(tb.text(), 'Auto Off', 'status after a hash change');
+      assertEqual(env.log.warnings, [], 'warnings');
+    });
+
+    await check(`${a.name}: a detached custom container is re-detected on interaction / navigation and its listener moves`, () => {
+      let boxA = null;
+      const tb = openToolbar(a, {}, (env) => {
+        windowPage(env, { scrollHeight: 844 });
+        boxA = scrollBox(env, 6000, 800); // max 5200
+      });
+      const { env } = tb;
+      scrollElement(env, boxA, 2600);
+      env.frame();
+      assertEqual(progressOf(env), 0.5, 'container A');
+      // The reader swaps its view (no URL change, no window scroll): the next wheel re-binds
+      boxA.remove();
+      const boxB = scrollBox(env, 4000, 800); // max 3200
+      tb.fire(env.windowTarget, 'wheel', { bubbles: false });
+      assertEqual([scrollListeners(boxA).length, scrollListeners(boxB).length], [0, 1], 'wheel: [old, new] listeners');
+      scrollElement(env, boxB, 1600);
+      env.frame();
+      assertEqual(progressOf(env), 0.5, 'container B');
+      // ...and the next touch
+      boxB.remove();
+      const boxC = scrollBox(env, 2400, 800); // max 1600
+      boxC.scrollTop = 400;
+      const touch = { touches: [{ clientX: 10, clientY: 10 }], changedTouches: [{ clientX: 10, clientY: 10 }] };
+      tb.fire(env.document.body, 'touchstart', touch);
+      tb.fire(env.document.body, 'touchend', { touches: [], changedTouches: touch.changedTouches });
+      assertEqual([scrollListeners(boxB).length, scrollListeners(boxC).length], [0, 1], 'touch: [old, new] listeners');
+      env.advance(300);
+      env.frame();
+      assertEqual([progressOf(env), env.rafs.size], [ratio(400, 1600), 0], 'container C [progress, frames]');
+
+      // SPA navigation that swaps the container 100 ms after pushState (React / Vue)
+      tb.inst.toggle();
+      for (let i = 0; i < 10; i++) env.frame();
+      assert(boxC.scrollTop > 400, 'auto-scroll did not move container C');
+      env.sandbox.history.pushState(null, '', '/chapter-9');
+      assert(!tb.playing(), 'still playing after navigating');
+      env.advance(100);
+      boxC.remove();
+      const boxD = scrollBox(env, 4000, 800); // max 3200
+      boxD.scrollTop = 800;
+      env.advance(200);
+      env.frame();
+      assertEqual([scrollListeners(boxC).length, scrollListeners(boxD).length], [0, 1], 'navigation: [old, new] listeners');
+      assertEqual([progressOf(env), env.rafs.size], [0.25, 0], 'container D [progress, frames]');
+      tb.inst.destroy();
+      assertEqual([scrollListeners(boxD).length, env.activeListeners(), env.timers.size, env.rafs.size], [0, 0, 0, 0], '[container listeners, listeners, timers, frames] after destroy');
+      assertEqual(env.log.warnings, [], 'warnings');
+    });
+
+    // ---- history cleanup / chaining ----
+    await check(`${a.name}: destroy() restores history.pushState / replaceState and removes popstate`, () => {
+      const env = createEnv({ stored: enabled });
+      const H = env.sandbox.history;
+      const proto = Object.getPrototypeOf(H);
+      runIn(env, a.code, a.name);
+      for (const k of ['pushState', 'replaceState']) assert(ownMethod(H, k) && H[k] !== proto[k], `${k} not wrapped`);
+      const popstate = () => env.windowTarget._listeners.filter((l) => l.type === 'popstate').length;
+      assertEqual(popstate(), 1, 'popstate listeners while open');
+      assertEqual(env.windowTarget._listeners.filter((l) => l.type === 'hashchange').length, 0, 'hashchange listeners');
+      H.pushState(null, '', '/a'); // also leaves a re-sync timer pending
+      env.instance().destroy();
+      for (const k of ['pushState', 'replaceState']) assert(!ownMethod(H, k) && H[k] === proto[k], `${k} not restored`);
+      assertEqual([popstate(), env.activeListeners(), env.timers.size, env.rafs.size], [0, 0, 0, 0], '[popstate listeners, listeners, timers, frames]');
+      H.pushState(null, '', '/b');
+      env.popTo('/c');
+      assertEqual([env.sandbox.location.pathname, env.timers.size, env.rafs.size], ['/c', 0, 0], '[pathname, timers, frames] after destroy');
+      // A page that had its own wrapper (an own property) gets exactly that back
+      const env2 = createEnv({ stored: enabled });
+      const pageWrap = function (...args) { return proto.pushState.apply(this, args); };
+      env2.sandbox.history.pushState = pageWrap;
+      runIn(env2, a.code, a.name);
+      assert(env2.sandbox.history.pushState !== pageWrap, 'page wrapper not wrapped');
+      env2.instance().destroy();
+      assert(env2.sandbox.history.pushState === pageWrap, 'page wrapper not restored');
+      assert(!ownMethod(env2.sandbox.history, 'replaceState'), 'replaceState left as an own property');
+    });
+
+    await check(`${a.name}: a wrapper added on top of ours keeps working; after destroy() ours is a side-effect-free passthrough`, () => {
+      const tb = openToolbar(a, {}, (env) => windowPage(env));
+      const { env } = tb;
+      const H = env.sandbox.history;
+      const proto = Object.getPrototypeOf(H);
+      const ours = H.pushState;
+      let ext = 0;
+      const external = function (...args) { ext++; return ours.apply(this, args); };
+      H.pushState = external;
+      tb.inst.toggle();
+      env.frame();
+      H.pushState(null, '', '/two');
+      assert(!tb.playing() && ext === 1, 'navigation through the outer wrapper not handled');
+      // Errors and return values pass straight through
+      let thrown = null;
+      try { H.pushState(null, '', 'throw'); } catch (err) { thrown = err; }
+      assert(thrown && thrown.message === 'pushState blocked (test)', 'the original error must propagate');
+      tb.inst.destroy();
+      assert(H.pushState === external, 'destroy() clobbered the outer wrapper');
+      assert(!ownMethod(H, 'replaceState') && H.replaceState === proto.replaceState, 'replaceState not restored');
+      const calls = env.log.historyCalls;
+      const ret = H.pushState({ s: 3 }, '', '/three');
+      assertEqual([ret, ext, env.log.historyCalls, env.sandbox.location.pathname, H.state], [undefined, 3, calls + 1, '/three', { s: 3 }], '[return, outer calls, original calls, pathname, state]');
+      assertEqual([env.timers.size, env.rafs.size, env.activeListeners(), !!env.host()], [0, 0, 0, false], '[timers, frames, listeners, toolbar] after passthrough');
+      assertEqual(env.log.warnings, [], 'warnings');
+    });
+
+    await check(`${a.name}: destroy() with the status, close-confirm and SPA re-sync timers pending leaves nothing behind`, () => {
+      const tb = openToolbar(a, {}, (env) => windowPage(env));
+      const { env } = tb;
+      tap(tb, tb.pin, POINTERS[0]); // status timer
+      env.sandbox.history.pushState(null, '', '/next'); // re-sync timer + progress frame
+      const p = press(tb, tb.close, 'touch');
+      env.advance(660); // long press fired: close-confirm timer
+      assert(env.host() && tb.text() === 'Auto Off', 'long press did not fire');
+      assert(env.timers.size >= 3, `expected pending timers, found ${env.timers.size}`);
+      tb.inst.destroy();
+      assertEqual([env.timers.size, env.rafs.size, env.activeListeners(), !!env.host()], [0, 0, 0, false], '[timers, frames, listeners, toolbar]');
+      p.release();
+      p.click();
+      env.advance(3000);
+      env.frame();
+      assertEqual([env.timers.size, env.rafs.size, env.log.warnings], [0, 0, []], '[timers, frames, warnings] later');
+    });
+  }
+
+  for (const a of manualArtifacts) {
+    await check(`${a.name}: running it again (toggle close) also restores history`, () => {
+      const env = createEnv({ completion: true });
+      const H = env.sandbox.history;
+      runIn(env, a.code, a.name);
+      assert(ownMethod(H, 'pushState'), 'not wrapped');
+      runIn(env, a.code, a.name);
+      assert(!env.host() && !ownMethod(H, 'pushState') && !ownMethod(H, 'replaceState'), 'history not restored');
+      runIn(env, a.code, a.name); // open again: one wrapper, not two
+      H.pushState(null, '', '/x');
+      assertEqual(env.timers.size >= 1, true, 'navigation not seen after reopening');
+      runIn(env, a.code, a.name);
+      assert(!ownMethod(H, 'pushState'), 'history not restored after reopening');
+    });
+  }
+  await check(`${USERSCRIPT_FILE}: when it does not open, history and popstate are untouched`, () => {
+    for (const stored of [undefined, JSON.stringify({ autoOpen: false, hasCustomized: false })]) {
+      const env = createEnv({ stored });
+      runIn(env, userscript, USERSCRIPT_FILE);
+      assert(!ownMethod(env.sandbox.history, 'pushState') && !ownMethod(env.sandbox.history, 'replaceState'), 'history wrapped');
+      assertEqual(env.windowTarget._listeners.length, 0, 'window listeners');
+    }
+  });
 
   console.log(`\n${failures ? 'FAILED' : 'OK'}: ${passes} passed, ${failures} failed`);
   process.exit(failures ? 1 : 0);
