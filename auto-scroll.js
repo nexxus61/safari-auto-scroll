@@ -1,6 +1,12 @@
 (() => {
   'use strict';
 
+  // ---- Launch mode (build hook) ----
+  // 'manual': started by the Apple Shortcut or the bookmarklet. Toggles the toolbar open/closed (v1.1 behavior).
+  // 'auto'  : started by the userscript (auto-open). Never closes an open toolbar and never calls completion().
+  // scripts/build.mjs rewrites this exact line for auto-scroll.user.js, so keep it on a single line.
+  const LAUNCH_MODE = 'manual';
+
   const INSTANCE_KEY = '__mwAutoScrollInstance__';
   const HOST_TAG = 'mw-autoscroll-host';
   const DESTROY_EVENT = 'mwautoscroll:destroy';
@@ -10,26 +16,30 @@
     // ---- Toggle (single instance / singleton) ----
     const prev = window[INSTANCE_KEY];
     if (prev && typeof prev.destroy === 'function') {
-      prev.destroy();
+      if (LAUNCH_MODE === 'manual') prev.destroy(); // An auto launch leaves an open toolbar untouched
       return;
     }
     // If an instance was created in a different JS context, close it via the DOM
     const orphan = document.querySelector(HOST_TAG);
     if (orphan) {
-      try { orphan.dispatchEvent(new CustomEvent(DESTROY_EVENT)); } catch (_) {}
-      try { if (orphan.isConnected) orphan.remove(); } catch (_) {}
+      if (LAUNCH_MODE === 'manual') {
+        try { orphan.dispatchEvent(new CustomEvent(DESTROY_EVENT)); } catch (_) {}
+        try { if (orphan.isConnected) orphan.remove(); } catch (_) {}
+      }
       return;
     }
-    instance = createAutoScroll();
+    instance = createAutoScroll({ launchMode: LAUNCH_MODE });
     window[INSTANCE_KEY] = instance;
   } catch (err) {
     try { if (instance) instance.destroy(); } catch (_) {}
     try { console.warn('[AutoScroll] failed to initialize:', err); } catch (_) {}
   } finally {
-    if (typeof completion === 'function') completion();
+    // Apple Shortcuts: tells the "Run JavaScript on Webpage" action that the script finished.
+    // scripts/build.mjs removes the next line from auto-scroll.user.js, so keep it on a single line.
+    if (LAUNCH_MODE === 'manual' && typeof completion === 'function') completion();
   }
 
-  function createAutoScroll() {
+  function createAutoScroll(options) {
     // ================= SETTINGS =================
     const AUTO_START = false;              // Set to true to start scrolling as soon as the script runs
     const SLOWDOWN_FACTOR = 1.75;          // All profiles (and manual speeds) are divided by this factor
@@ -43,7 +53,8 @@
       { key: 'fast', label: 'Fast', value: 2.0 }
     ];
     const LAYOUTS = ['horizontal', 'vertical'];
-    const STORAGE_KEY = 'mwAutoScroll.v1';
+    const STORAGE_KEY = 'mwAutoScroll.v1'; // Unchanged since v1.1 so saved per-site settings carry over
+    const SCHEMA_VERSION = 2;              // v2 adds autoOpen + hasCustomized to the same record
     const MAX_DT = 0.05;
     const START_EASE_MS = 500;
     const CHANGE_EASE_MS = 400;
@@ -60,6 +71,10 @@
     const STUCK_CONFIRM_MS = 1200;
     const MIN_CONTAINER_RATIO = 0.6;
     const PEN_DEDUPE_MS = 700;
+
+    // How this instance was started: 'manual' (Shortcut / bookmarklet) or 'auto' (userscript auto-open).
+    // Both modes currently start identically; this is the hook for auto-open specific start behavior.
+    const LAUNCH = options && options.launchMode === 'auto' ? 'auto' : 'manual';
 
     const now = () => performance.now();
     const noop = () => {};
@@ -238,7 +253,12 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     let labelOverride = null;
     let wakeLock = null, wakePending = false;
 
-    const api = { destroy, toggle: () => togglePlay() };
+    const api = {
+      destroy,
+      toggle: () => togglePlay(),
+      launchMode: LAUNCH,
+      getSettings: () => Object.assign({}, state) // Read-only snapshot of this site's settings
+    };
 
     try {
       buildUI();
@@ -325,7 +345,12 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     // ================= PERSISTENCE =================
     function defaultSettings() {
       // layout: null = automatic (follows screen orientation), 'horizontal' / 'vertical' = manual choice
-      return { speed: 1.0, profile: 'normal', x: null, y: null, collapsed: false, layout: null };
+      // autoOpen: open the toolbar automatically on this site (userscript whitelist)
+      // hasCustomized: the user has changed a setting on this site
+      return {
+        speed: 1.0, profile: 'normal', x: null, y: null, collapsed: false, layout: null,
+        autoOpen: false, hasCustomized: false
+      };
     }
 
     function loadSettings() {
@@ -334,7 +359,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
         const raw = window.localStorage.getItem(STORAGE_KEY);
         if (raw) {
           const o = JSON.parse(raw);
-          if (o && typeof o === 'object') {
+          if (o && typeof o === 'object' && !Array.isArray(o)) {
             if (typeof o.speed === 'number' && isFinite(o.speed)) s.speed = clampSpeed(o.speed);
             if (typeof o.x === 'number' && isFinite(o.x) && typeof o.y === 'number' && isFinite(o.y)) {
               s.x = o.x;
@@ -342,6 +367,14 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
             }
             if (typeof o.collapsed === 'boolean') s.collapsed = o.collapsed;
             if (LAYOUTS.indexOf(o.layout) !== -1) s.layout = o.layout;
+            if (typeof o.hasCustomized === 'boolean') {
+              s.hasCustomized = o.hasCustomized;
+              s.autoOpen = o.autoOpen === true;
+            } else {
+              // Legacy v1.1 record: the user already configured this site, and auto-open did not exist yet
+              s.hasCustomized = true;
+              s.autoOpen = false;
+            }
           }
         }
       } catch (_) {
@@ -351,16 +384,21 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       return s;
     }
 
-    function saveSettings() {
+    function saveSettings(options) {
+      // Every save path (speed, layout, position, collapse) is a user change, so it marks the site as customized.
+      // Pass { customized: false } for a save that must not do that.
+      if (!(options && options.customized === false)) state.hasCustomized = true;
       try {
         window.localStorage.setItem(STORAGE_KEY, JSON.stringify({
-          v: 1,
+          v: SCHEMA_VERSION,
           speed: state.speed,
           profile: state.profile,
           x: state.x,
           y: state.y,
           collapsed: state.collapsed,
-          layout: state.layout
+          layout: state.layout,
+          autoOpen: state.autoOpen,
+          hasCustomized: state.hasCustomized
         }));
       } catch (_) {}
     }
