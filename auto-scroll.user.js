@@ -123,6 +123,10 @@
     const HOLD_SLOP = 24;                  // While repeating, moving this far off the button stops the repeat
     const SCRUB_DEADZONE = 6;              // Movement on the speed label before scrubbing starts
     const SCRUB_PX_PER_STEP = 15;          // Scrub distance per 0.1x step
+    const PROG_EASE_MS = 200;              // Lazy-load growth: time constant for easing the progress back
+    const PROG_MAX_DT = 50;                // ...and the most time one progress update may ease over
+    const RING_LEN = 2 * Math.PI * 23;     // Circumference of the collapsed button's progress ring (r = 23)
+    const PASSIVE = { passive: true };
 
     // How this instance was started: 'manual' (Shortcut / bookmarklet) or 'auto' (userscript auto-open).
     // Both modes currently start identically; this is the hook for auto-open specific start behavior.
@@ -227,6 +231,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
   border: 1px solid rgba(255, 255, 255, .16);
   box-shadow: 0 8px 24px rgba(0, 0, 0, .35);
   color: rgba(255, 255, 255, .92);
+  position: relative;
 }
 .wrap.collapsed .fab { display: inline-flex; }
 .wrap.is-playing .fab { color: #30d158; box-shadow: 0 0 0 2.5px #30d158, 0 8px 24px rgba(0, 0, 0, .35); }
@@ -253,6 +258,32 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 .wrap.is-vertical .seg { flex-direction: column; align-self: stretch; }
 .wrap.is-vertical .seg button { width: 100%; padding: 0 7px; font-size: 12px; }
 .wrap.is-vertical .speed { min-width: 0; padding: 5px 0; font-size: 14px; cursor: ns-resize; }
+
+/* ---- Reading progress: out of flow and pointer-events: none, so it never changes the toolbar's
+   size or catches a tap, hold, drag or scrub. --p (0..1) is set on .prog by the script. ---- */
+.prog {
+  position: absolute; left: 1px; top: 1px; right: 1px; bottom: 1px;
+  border-radius: 17px; overflow: hidden;
+  pointer-events: none;
+  box-shadow: inset 0 -2px rgba(255, 255, 255, .07);
+}
+.wrap.collapsed .prog { display: none; }
+.pf {
+  position: absolute; left: 0; bottom: 0;
+  width: 100%; height: 2px;
+  background: rgba(255, 255, 255, .55);
+  transform-origin: 0 0;
+  transform: scaleX(var(--p, 0));
+  transition: transform .35s ease-out;
+}
+.pv { display: none; top: 0; width: 2px; height: 100%; transform: scaleY(var(--p, 0)); }
+.wrap.is-vertical .prog { box-shadow: inset 2px 0 rgba(255, 255, 255, .07); }
+.wrap.is-vertical .ph { display: none; }
+.wrap.is-vertical .pv { display: block; }
+.ring { position: absolute; left: -1px; top: -1px; transform: rotate(-90deg); }
+.ring circle { fill: none; stroke-width: 2; }
+.rt { stroke: rgba(255, 255, 255, .12); }
+.ra { stroke: rgba(255, 255, 255, .8); transition: stroke-dashoffset .35s ease-out; }
 `;
 
     const STROKE = { fill: 'none', stroke: 'currentColor', 'stroke-width': '2.2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' };
@@ -297,6 +328,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     const stepDirs = new Map(); // + / - button -> +1 / -1 (hold-to-repeat)
 
     let host = null, root = null, wrap = null, btnPlay = null, btnLayout = null, fab = null, speedLabel = null;
+    let progEl = null, ringArc = null;
     const profileButtons = [];
 
     const state = loadSettings();
@@ -315,6 +347,10 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     let idleTimer = 0, resizeTimer = 0, orientTimer = 0, labelTimer = 0;
     let labelOverride = null;
     let wakeLock = null, wakePending = false;
+    // Reading progress: progShown = displayed ratio, progKey = last value written to the DOM (x1000),
+    // progEasing = easing back after lazy-loaded content made the page taller, progSnap = next update shows the raw ratio
+    let progShown = 0, progTop = 0, progMax = 0, progTs = 0, progKey = -1, progEasing = false, progSnap = true;
+    let progRaf = 0, scrollEl = null;   // Pending progress frame; container whose scroll listener is attached
 
     const api = {
       destroy,
@@ -330,6 +366,8 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       updateOrientation();
       updateUI();
       clampAndApply();
+      setTarget(detectTarget(false));
+      updateProgress();
       wake();
       if (AUTO_START) play();
     } catch (err) {
@@ -474,10 +512,10 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       return e;
     }
 
-    function icon(shapes, size, cls) {
+    function icon(shapes, size, cls, box) {
       const NS = 'http://www.w3.org/2000/svg';
       const svg = document.createElementNS(NS, 'svg');
-      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.setAttribute('viewBox', box || '0 0 24 24');
       svg.setAttribute('width', String(size || 18));
       svg.setAttribute('height', String(size || 18));
       svg.setAttribute('aria-hidden', 'true');
@@ -622,10 +660,21 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       fab = el('button', 'fab', { type: 'button', 'aria-label': 'Expand controls' });
       fab.appendChild(icon(SHAPE.play, 22, 'i-play'));
       fab.appendChild(icon(SHAPE.pause, 22, 'i-pause'));
+      // Progress ring: a track and an arc that starts at 12 o'clock (stroke-dashoffset is set by renderProgress)
+      const ring = icon([
+        ['circle', { class: 'rt', cx: '25', cy: '25', r: '23' }],
+        ['circle', { class: 'ra', cx: '25', cy: '25', r: '23', 'stroke-dasharray': RING_LEN.toFixed(2) + ' 200' }]
+      ], 50, 'ring', '0 0 50 50');
+      ringArc = ring.childNodes[1];
+      fab.appendChild(ring);
       bindAction(fab, () => setCollapsed(false));
 
+      // Thin progress bar along the toolbar's bottom edge (left edge in the vertical layout)
+      progEl = el('div', 'prog', { 'aria-hidden': 'true' });
+      progEl.append(el('div', 'pf ph'), el('div', 'pf pv'));
+
       bar.append(grip, btnPlay, sep(), seg, sep(), btnMinus, speedLabel, btnPlus, sep(), btnLayout, btnCollapse, btnClose);
-      wrap.append(bar, fab);
+      wrap.append(bar, progEl, fab);
       root.appendChild(wrap);
 
       (document.documentElement || document.body).appendChild(host);
@@ -679,6 +728,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       updateUI();
       clampAndApply();
       saveSettings();
+      scheduleProgress();
       wake();
     }
 
@@ -720,6 +770,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       }
       clampAndApply(); // Keep the bar fully inside the screen edges
       saveSettings();
+      scheduleProgress();
       wake();
     }
 
@@ -761,22 +812,27 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     function onResize() {
       updateOrientation();
       clampAndApply();
+      refreshProgress();
       resizeTimer = cancel(resizeTimer);
       resizeTimer = later(() => {
         resizeTimer = 0;
         updateOrientation();
         clampAndApply();
+        if (!playing) setTarget(detectTarget(false)); // While playing, frame() keeps the target
+        refreshProgress();
       }, 250);
     }
 
     function onOrientation() {
       updateOrientation();
       clampAndApply();
+      refreshProgress();
       orientTimer = cancel(orientTimer);
       orientTimer = later(() => {
         orientTimer = 0;
         updateOrientation();
         clampAndApply();
+        refreshProgress();
       }, 400);
     }
 
@@ -1103,6 +1159,83 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       return getTop() + getViewHeight() >= getScrollHeight() - BOTTOM_TOLERANCE;
     }
 
+    // ================= READING PROGRESS =================
+    // Sets the scroll target and keeps the progress scroll listener on it: window always has one (bindEvents),
+    // a scrollable container gets its own, and the old container's listener is removed on a switch.
+    function setTarget(t) {
+      if (!sameTarget(t, target)) progSnap = true; // Another scroller: show its progress at once
+      target = t;
+      const node = t && t.type === 'element' ? t.el : null;
+      if (node === scrollEl) return;
+      if (scrollEl) scrollEl.removeEventListener('scroll', scheduleProgress, PASSIVE);
+      scrollEl = node;
+      if (node) node.addEventListener('scroll', scheduleProgress, PASSIVE);
+    }
+
+    // Paused: one update per frame at most, and only after a scroll / resize (no idle loop).
+    // Playing: frame() updates the progress, so no second animation frame loop is started.
+    function scheduleProgress() {
+      if (destroyed || rafId || progRaf) return;
+      progRaf = requestAnimationFrame(() => {
+        progRaf = 0;
+        updateProgress();
+      });
+    }
+
+    function refreshProgress() {
+      progSnap = true; // The viewport changed: show the exact ratio, no easing
+      scheduleProgress();
+    }
+
+    function cancelProgress() {
+      if (progRaf) {
+        try { cancelAnimationFrame(progRaf); } catch (_) {}
+        progRaf = 0;
+      }
+    }
+
+    function updateProgress() {
+      if (destroyed || !wrap) return;
+      if (!targetIsValid()) setTarget(detectTarget(false));
+      const t = now();
+      const top = getTop();
+      const view = getViewHeight();
+      const max = getScrollHeight() - view;
+      let raw = 0; // A page that cannot scroll (or reports odd values) shows 0
+      if (max > 0 && isFinite(max) && isFinite(top)) {
+        raw = top > 0 && max - top <= BOTTOM_TOLERANCE ? 1 : Math.min(1, Math.max(0, top / max));
+      }
+      let v = raw;
+      const moved = top - progTop;
+      // Lazy-loaded images made the page taller while reading forward: the raw ratio drops at once
+      // (e.g. 60% -> 35%). Ease the indicator back over a few hundred ms instead. Scrolling up (so also a
+      // jump to the top), a jump of more than one screen, reaching the bottom (raw 1) and a viewport
+      // change all show the raw ratio at once.
+      if (!progSnap && raw < progShown && moved > -1 && moved < view &&
+          (progEasing || max > progMax + 1)) {
+        const dt = Math.min(PROG_MAX_DT, Math.max(0, t - progTs));
+        v = raw + (progShown - raw) * Math.exp(-dt / PROG_EASE_MS);
+        if (v - raw < 0.001) v = raw;
+      }
+      progEasing = v !== raw;
+      progSnap = false;
+      progShown = v;
+      progTop = isFinite(top) ? top : 0;
+      progMax = isFinite(max) ? max : 0;
+      progTs = t;
+      renderProgress(v);
+      if (progEasing && !playing) scheduleProgress(); // Short, self-ending: stops once eased in
+    }
+
+    // Writes the ratio to the bar (--p) and the ring (stroke-dashoffset), only when it changed by 0.1%
+    function renderProgress(v) {
+      const key = Math.round((v > 0 ? Math.min(v, 1) : 0) * 1000);
+      if (key === progKey || !progEl || !ringArc) return;
+      progKey = key;
+      progEl.style.setProperty('--p', String(key / 1000));
+      ringArc.style.setProperty('stroke-dashoffset', (RING_LEN * (1 - key / 1000)).toFixed(2) + 'px');
+    }
+
     // ================= SPEED / EASING =================
     function targetVelocity() {
       return state.speed * BASE_PX_PER_SEC;
@@ -1135,7 +1268,8 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     // ================= PLAYBACK =================
     function play() {
       if (destroyed || playing) return;
-      target = detectTarget(false);
+      cancelProgress(); // frame() takes over the progress updates
+      setTarget(detectTarget(false));
       prepareTarget(target);
       playing = true;
       accumulator = 0;
@@ -1164,6 +1298,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       accumulator = 0;
       releaseWakeLock();
       updateUI();
+      updateProgress();
     }
 
     function togglePlay() {
@@ -1187,7 +1322,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       lastTs = ts;
 
       if (!targetIsValid()) {
-        target = detectTarget(false);
+        setTarget(detectTarget(false));
         prepareTarget(target);
       }
 
@@ -1232,7 +1367,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
             retargeted = true;
             const alt = detectTarget(target && target.type === 'window');
             if (alt && !sameTarget(alt, target)) {
-              target = alt;
+              setTarget(alt);
               prepareTarget(alt);
               stuckSince = 0;
               accumulator = 0;
@@ -1247,6 +1382,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
         }
       }
 
+      updateProgress();
       rafId = requestAnimationFrame(frame);
     }
 
@@ -1305,6 +1441,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       } else {
         lastTs = 0;
         if (playing) acquireWakeLock();
+        scheduleProgress();
       }
     }
 
@@ -1449,6 +1586,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       on(document, 'visibilitychange', onVisibility);
       on(window, 'pagehide', () => releaseWakeLock());
 
+      on(window, 'scroll', scheduleProgress, PASSIVE);
       on(window, 'resize', onResize);
       on(window, 'orientationchange', onOrientation);
       if (window.visualViewport) on(window.visualViewport, 'resize', onResize);
@@ -1468,6 +1606,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
         try { cancelAnimationFrame(rafId); } catch (_) {}
         rafId = 0;
       }
+      cancelProgress();
 
       releaseWakeLock();
 
@@ -1479,6 +1618,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
         try { t.removeEventListener(type, fn, opts); } catch (_) {}
       }
       listeners.length = 0;
+      setTarget(null); // Removes the container's progress scroll listener
       actions.clear();
       stepDirs.clear();
 
@@ -1496,7 +1636,6 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       scrub = null;
       tap = null;
       lastTap = null;
-      target = null;
     }
   }
 })();

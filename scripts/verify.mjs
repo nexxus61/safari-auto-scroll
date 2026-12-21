@@ -10,6 +10,9 @@
 //       userscript guards with zero DOM access, identical toolbar in all three files)
 //   6. Phase 2 speed controls, run against all three files: + / - tap and hold-to-repeat (touch,
 //      mouse, Apple Pencil), speed scrubbing on the speed label, toolbar dragging, destroy() mid-gesture
+//   7. Phase 3 reading progress, run against all three files: collapsed-button ring + toolbar bar in sync,
+//      window and container targets (listener moves on a target switch), non-scrollable / odd values,
+//      lazy-load easing (paused and playing), no idle animation frames, destroy() cleanup
 //
 // Usage: npm run verify   (Node built-ins + terser only)
 
@@ -83,7 +86,7 @@ class FakeEventTarget {
     if (!fn) return;
     const capture = captureOf(opts);
     if (this._listeners.some((l) => l.type === type && l.fn === fn && l.capture === capture)) return;
-    this._listeners.push({ type, fn, capture });
+    this._listeners.push({ type, fn, capture, passive: !!(opts && typeof opts === 'object' && opts.passive) });
     this._env.log.listenersAdded++;
   }
   removeEventListener(type, fn, opts) {
@@ -145,7 +148,10 @@ class FakeElement extends FakeEventTarget {
   set className(v) { this.classList._set = new Set(String(v).split(/\s+/).filter(Boolean)); }
   get parentElement() { return this.parentNode instanceof FakeElement ? this.parentNode : null; }
   get children() { return this.childNodes; }
-  setAttribute(k, v) { this.attributes.set(k, String(v)); }
+  setAttribute(k, v) {
+    this.attributes.set(k, String(v));
+    if (k === 'class') this.className = v; // like the DOM: the class attribute and classList are the same
+  }
   getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
   appendChild(child) {
     this._env.log.mutations++;
@@ -176,7 +182,7 @@ class FakeElement extends FakeEventTarget {
     this.shadow = new FakeShadowRoot(this._env, this, init);
     return this.shadow;
   }
-  getBoundingClientRect() { return { left: 0, top: 0, right: 120, bottom: 44, width: 120, height: 44, x: 0, y: 0 }; }
+  getBoundingClientRect() { return this._rect || { left: 0, top: 0, right: 120, bottom: 44, width: 120, height: 44, x: 0, y: 0 }; }
   // Supports a single tag (`button`) or class (`.speed`) selector; anything else matches nothing
   closest(sel) {
     const m = /^(?:([a-z][a-z0-9-]*)|\.([\w-]+))$/.exec(sel);
@@ -241,6 +247,7 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
     failCreateElement,
     store: new Map(),
     timers: new Map(),
+    rafs: new Map(), // Pending requestAnimationFrame callbacks; env.frame() runs them
     log: null
   };
   env.log = { documentAccess: 0, listenersAdded: 0, mutations: 0, created: 0, shadowRoots: 0, dispatched: [], warnings: [], completionCalls: 0, storageWrites: 0 };
@@ -272,12 +279,17 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
     performance: { now: () => (clock += 1) },
     console: { warn: (...a) => env.log.warnings.push(a.map(String).join(' ')), log() {}, error() {} },
     CustomEvent: FakeEvent,
-    getComputedStyle: () => ({ touchAction: 'auto', overflowY: 'visible', display: 'block', visibility: 'visible' }),
+    // A node's `_cs` overrides the defaults (e.g. overflowY: 'auto' for a scrollable container)
+    getComputedStyle: (n) => Object.assign({ touchAction: 'auto', overflowY: 'visible', display: 'block', visibility: 'visible' }, n && n._cs),
     setTimeout: (fn, ms) => { const id = nextTimer++; env.timers.set(id, { fn, ms, due: clock + (ms || 0) }); return id; },
     clearTimeout: (id) => { env.timers.delete(id); },
-    requestAnimationFrame: () => nextTimer++,
-    cancelAnimationFrame() {},
-    scrollBy() {},
+    requestAnimationFrame: (fn) => { const id = nextTimer++; env.rafs.set(id, fn); return id; },
+    cancelAnimationFrame: (id) => { env.rafs.delete(id); },
+    // Scrolls the window like a browser: clamped to 0 .. scrollHeight - innerHeight
+    scrollBy: (x, y) => {
+      const max = Math.max(0, env.document.documentElement.scrollHeight - sandbox.innerHeight);
+      sandbox.pageYOffset = Math.min(max, Math.max(0, (sandbox.pageYOffset || 0) + (y || 0)));
+    },
     addEventListener: (...a) => windowTarget.addEventListener(...a),
     removeEventListener: (...a) => windowTarget.removeEventListener(...a)
   };
@@ -311,6 +323,13 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
       next[1].fn();
     }
     if (end > clock) clock = end;
+  };
+  // One display frame: moves virtual time by `ms`, then runs the animation frame callbacks queued before it
+  env.frame = (ms = 16) => {
+    env.advance(ms);
+    const due = [...env.rafs.values()];
+    env.rafs.clear();
+    for (const fn of due) fn(clock);
   };
 
   env.windowTarget = windowTarget;
@@ -414,12 +433,14 @@ function dispatch(env, node, type, init) {
   return evt;
 }
 
-// Opens the toolbar from `artifact` with the given saved settings (autoOpen so the userscript opens too)
-function openToolbar(artifact, settings) {
+// Opens the toolbar from `artifact` with the given saved settings (autoOpen so the userscript opens too).
+// `setup(env)` runs before the script, e.g. to give the page a scroll height.
+function openToolbar(artifact, settings, setup) {
   const stored = JSON.stringify(Object.assign({
     v: 2, speed: 1, profile: 'normal', x: 100, y: 300, collapsed: false, layout: 'horizontal', autoOpen: true, hasCustomized: true
   }, settings));
   const env = createEnv({ stored });
+  if (setup) setup(env);
   runIn(env, artifact.code, artifact.name);
   const host = env.host();
   assert(host && host.shadow, 'toolbar not opened');
@@ -480,6 +501,82 @@ const POINTERS = [
 
 const oneDecimal = (v) => Math.round(v * 10) / 10 === v;
 const stepsBetween = (from, to) => Math.round((to - from) * 10);
+
+// ---- Phase 3: reading progress ----
+// The fake window: innerHeight 844, so a scrollHeight of 5844 gives a maximum scroll of 5000 px
+function windowPage(env, { scrollHeight = 5844, top = 0 } = {}) {
+  const html = env.document.documentElement;
+  html.scrollHeight = scrollHeight;
+  html.clientHeight = env.sandbox.innerHeight;
+  env.sandbox.pageYOffset = top;
+}
+
+// A scrollable container that detectTarget() picks when the window cannot scroll
+function scrollBox(env, scrollHeight, clientHeight) {
+  const box = env.document.createElement('div');
+  Object.assign(box, {
+    scrollHeight, clientHeight, scrollTop: 0,
+    _cs: { overflowY: 'auto' },
+    _rect: { left: 0, top: 0, right: 390, bottom: clientHeight, width: 390, height: clientHeight, x: 0, y: 0 }
+  });
+  env.document.body.appendChild(box);
+  return box;
+}
+
+function scrollWindow(env, y) {
+  if (y !== undefined) env.sandbox.pageYOffset = y;
+  dispatch(env, env.windowTarget, 'scroll', { bubbles: false });
+}
+
+function scrollElement(env, node, top) {
+  node.scrollTop = top;
+  dispatch(env, node, 'scroll', { bubbles: false }); // scroll does not bubble
+}
+
+const scrollListeners = (node) => node._listeners.filter((l) => l.type === 'scroll');
+const ratio = (top, max) => Math.round((top / max) * 1000) / 1000;
+
+// Reads the displayed progress from the DOM: the toolbar bar (--p) and the collapsed button's ring
+// (stroke-dashoffset). Both are always written, so they must agree whichever one is visible.
+function progressOf(env) {
+  const host = env.host();
+  assert(host && host.shadow, 'toolbar not found');
+  const nodes = descendants(host.shadow);
+  const bar = nodes.find((n) => n.classList.contains('prog'));
+  const arc = nodes.find((n) => n.classList.contains('ra'));
+  assert(bar && arc, 'progress bar / ring not found');
+  const p = bar.style.getPropertyValue('--p');
+  const offset = arc.style.getPropertyValue('stroke-dashoffset');
+  const length = parseFloat(arc.getAttribute('stroke-dasharray'));
+  assert(/^(0|1|0\.\d{1,3})$/.test(p), `bad --p value ${JSON.stringify(p)}`);
+  assert(/^\d+\.\d\dpx$/.test(offset), `bad stroke-dashoffset ${JSON.stringify(offset)}`);
+  assert(length > 0 && isFinite(length), `bad stroke-dasharray ${arc.getAttribute('stroke-dasharray')}`);
+  const barP = parseFloat(p);
+  const ringP = 1 - parseFloat(offset) / length;
+  assert(Math.abs(barP - ringP) < 0.001, `bar (${barP}) and ring (${ringP.toFixed(4)}) out of sync`);
+  return barP;
+}
+
+// No attribute or inline style in the toolbar may hold NaN or Infinity
+function assertNoBadValues(env) {
+  const host = env.host();
+  for (const n of [host, ...descendants(host.shadow)]) {
+    const values = [...n.attributes.values(), ...[...n.style._props.values()].map((x) => x.v)];
+    for (const [k, v] of Object.entries(n.style)) if (k !== '_props' && typeof v === 'string') values.push(v);
+    for (const v of values) assert(!/NaN|Infinity|undefined/.test(v), `bad value ${JSON.stringify(v)} on <${n.localName} class="${n.className}">`);
+  }
+}
+
+// Rules of the toolbar stylesheet: selector -> declarations (whitespace collapsed)
+function cssRules(source) {
+  const css = /const CSS = `([^`]*)`;/.exec(source)[1].replace(/\/\*[\s\S]*?\*\//g, '');
+  const rules = new Map();
+  for (const m of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const sel = m[1].trim().replace(/\s+/g, ' ');
+    rules.set(sel, (rules.get(sel) || '') + m[2].replace(/\s+/g, ' ') + ';');
+  }
+  return rules;
+}
 
 // ---------------------------------------------------------------------------
 // Checks
@@ -1179,6 +1276,348 @@ async function main() {
       p.release();
       assertEqual(tb.speed(), 1.3, 'speed changed after destroy (scrub)');
       assertEqual(tb.env.log.warnings, [], 'warnings');
+    });
+  }
+
+  section('10. Runtime: Phase 3 reading progress (ring + bar, container targets, lazy-load easing, battery, cleanup)');
+  await check('the progress bar and ring are out of flow and ignore pointer events (toolbar geometry unchanged)', () => {
+    const rules = cssRules(source);
+    const has = (sel, decl) => assert((rules.get(sel) || '').includes(decl), `CSS rule "${sel}" must contain "${decl}"`);
+    has('.prog', 'position: absolute');
+    has('.prog', 'pointer-events: none');
+    has('.prog', 'overflow: hidden');
+    has('.pf', 'position: absolute');
+    has('.ring', 'position: absolute');
+    has('svg', 'pointer-events: none');
+    has('.fab', 'position: relative');
+    has('.wrap.collapsed .prog', 'display: none');
+    for (const [sel, decls] of rules) {
+      if (/\.(prog|pf|ph|pv|ring|rt|ra)\b/.test(sel) && /position:/.test(decls)) {
+        assert(/position: absolute/.test(decls), `"${sel}" must stay position: absolute`);
+      }
+    }
+    // The in-flow toolbar is unchanged: the bar's controls, then the collapsed button. The progress
+    // elements are the only additions, and they are all absolutely positioned overlays.
+    const env = createEnv({ stored: enabled });
+    runIn(env, source, SOURCE_FILE);
+    const wrap = descendants(env.host().shadow).find((n) => n.classList.contains('wrap'));
+    const classes = (n) => n.childNodes.map((c) => c.className);
+    assertEqual(classes(wrap), ['bar', 'prog', 'fab'], 'toolbar children');
+    assertEqual(classes(wrap.childNodes[0]), ['grip', 'play', 'sep', 'seg', 'sep', 'step', 'speed', 'step', 'sep', 'layout', 'collapse', 'close'], 'bar children');
+    assertEqual(classes(wrap.childNodes[1]), ['pf ph', 'pf pv'], 'progress bar children');
+    assertEqual(classes(wrap.childNodes[2]), ['i-play', 'i-pause', 'ring'], 'collapsed button children');
+    assertEqual(wrap.childNodes[1].getAttribute('aria-hidden'), 'true', 'progress bar aria-hidden');
+  });
+
+  for (const a of artifacts) {
+    await check(`${a.name}: window progress starts at 0 and follows scrolling to 1; bar and ring stay in sync across collapse / layout / resize`, () => {
+      const tb = openToolbar(a, {}, (env) => windowPage(env));
+      const { env } = tb;
+      assertEqual(progressOf(env), 0, 'initial progress');
+      assertEqual(env.rafs.size, 0, 'animation frames pending after opening');
+      const ws = scrollListeners(env.windowTarget);
+      assert(ws.length === 1 && ws[0].passive && !ws[0].capture, 'expected one passive window scroll listener');
+      let last = 0;
+      for (const y of [500, 1250, 2500, 3750, 4400, 5000]) {
+        for (let i = 0; i < 3; i++) scrollWindow(env, y - 2 + i);
+        assertEqual(env.rafs.size, 1, `scroll events at ${y} must share one animation frame`);
+        env.frame();
+        const p = progressOf(env);
+        assertEqual(p, y === 5000 ? 1 : ratio(y, 5000), `progress at ${y} px`);
+        assert(p >= last, `progress went backwards at ${y} px`);
+        last = p;
+        assertEqual(env.rafs.size, 0, `animation frames pending after the update at ${y} px`);
+      }
+      scrollWindow(env, 2500);
+      env.frame();
+      assertEqual(progressOf(env), 0.5, 'progress at 2500 px');
+      click(env, 'Collapse');
+      env.frame();
+      assert(tb.wrap.classList.contains('collapsed'), 'not collapsed');
+      assertEqual(progressOf(env), 0.5, 'progress after collapsing');
+      scrollWindow(env, 1000);
+      env.frame();
+      assertEqual(progressOf(env), 0.2, 'progress while collapsed');
+      click(env, 'Paused, Expand controls');
+      env.frame();
+      assert(!tb.wrap.classList.contains('collapsed'), 'not expanded');
+      assertEqual(progressOf(env), 0.2, 'progress after expanding');
+      click(env, 'Switch to vertical layout');
+      env.frame();
+      assert(tb.wrap.classList.contains('is-vertical'), 'not vertical');
+      assertEqual(progressOf(env), 0.2, 'progress after switching to vertical');
+      scrollWindow(env, 4000);
+      env.frame();
+      assertEqual(progressOf(env), 0.8, 'progress in the vertical layout');
+      click(env, 'Switch to horizontal layout');
+      env.frame();
+      assertEqual(progressOf(env), 0.8, 'progress after switching back to horizontal');
+      // Rotation / resize: the viewport grows by 200 px, so the maximum scroll shrinks to 4800 px
+      env.sandbox.innerHeight = 1044;
+      tb.fire(env.windowTarget, 'resize', { bubbles: false });
+      env.frame();
+      assertEqual(progressOf(env), ratio(4000, 4800), 'progress right after a resize');
+      env.advance(500);
+      env.frame();
+      assertEqual(progressOf(env), ratio(4000, 4800), 'progress after the resize settled');
+      tb.fire(env.windowTarget, 'orientationchange', { bubbles: false });
+      env.advance(500);
+      env.frame();
+      assertEqual(progressOf(env), ratio(4000, 4800), 'progress after an orientation change');
+      assertEqual([env.rafs.size, env.log.warnings], [0, []], '[pending animation frames, warnings]');
+      assertNoBadValues(env);
+    });
+
+    await check(`${a.name}: tracks a scrollable container chosen by detectTarget() and moves its scroll listener when the target changes`, () => {
+      let boxA = null;
+      const tb = openToolbar(a, {}, (env) => {
+        windowPage(env, { scrollHeight: 844 }); // the window itself cannot scroll
+        boxA = scrollBox(env, 6000, 800); // max 5200
+      });
+      const { env } = tb;
+      assertEqual(progressOf(env), 0, 'initial progress');
+      const ls = scrollListeners(boxA);
+      assert(ls.length === 1 && ls[0].passive, 'expected one passive scroll listener on the container');
+      scrollElement(env, boxA, 2600);
+      assertEqual(env.rafs.size, 1, 'animation frames after a container scroll');
+      env.frame();
+      assertEqual(progressOf(env), 0.5, 'container at 2600 / 5200');
+      scrollWindow(env, 300); // a window scroll keeps reading the container
+      env.frame();
+      assertEqual(progressOf(env), 0.5, 'progress after a window scroll');
+
+      // The page swaps its scroller (e.g. the next chapter): re-detection moves the listener
+      boxA.remove();
+      const boxB = scrollBox(env, 4000, 800); // max 3200
+      boxB.scrollTop = 800;
+      tb.fire(env.windowTarget, 'resize', { bubbles: false });
+      env.advance(300);
+      env.frame();
+      assertEqual([scrollListeners(boxA).length, scrollListeners(boxB).length], [0, 1], '[old, new] container scroll listeners');
+      assertEqual(progressOf(env), 0.25, 'new container at 800 / 3200');
+      scrollElement(env, boxB, 3200);
+      env.frame();
+      assertEqual(progressOf(env), 1, 'new container at the bottom');
+
+      // Playing: frame() updates the progress and re-targets when the container goes away
+      scrollElement(env, boxB, 1600);
+      env.frame();
+      tb.inst.toggle();
+      for (let i = 0; i < 40; i++) env.frame();
+      assert(boxB.scrollTop > 1600, 'auto-scroll did not move the container');
+      assertEqual(progressOf(env), ratio(boxB.scrollTop, 3200), 'progress while playing');
+      boxB.remove();
+      const boxC = scrollBox(env, 2400, 800); // max 1600
+      boxC.scrollTop = 400;
+      env.frame();
+      assertEqual([scrollListeners(boxB).length, scrollListeners(boxC).length], [0, 1], '[old, new] listeners after re-targeting while playing');
+      assertEqual(env.rafs.size, 1, 'animation frames while playing');
+      tb.inst.toggle();
+      assertEqual(progressOf(env), ratio(boxC.scrollTop, 1600), 'progress after re-targeting');
+
+      // The container disappears while paused: the next scroll falls back to the window
+      boxC.remove();
+      scrollWindow(env);
+      env.frame();
+      assertEqual(scrollListeners(boxC).length, 0, 'listeners left on a removed container');
+      assertEqual(progressOf(env), 0, 'window that cannot scroll');
+
+      const boxD = scrollBox(env, 3000, 800);
+      tb.fire(env.windowTarget, 'resize', { bubbles: false });
+      env.advance(300);
+      env.frame();
+      assertEqual(scrollListeners(boxD).length, 1, 'listener on the next container');
+      scrollElement(env, boxD, 100); // leaves an animation frame pending
+      tb.inst.destroy();
+      assertEqual([scrollListeners(boxD).length, env.activeListeners(), env.rafs.size, env.timers.size], [0, 0, 0, 0], '[container listeners, listeners, animation frames, timers] after destroy');
+      assertEqual(env.log.warnings, [], 'warnings');
+    });
+
+    await check(`${a.name}: a page that cannot scroll (or reports odd values) shows 0, never NaN / Infinity; overscroll is clamped`, () => {
+      const cases = [
+        ['scrollHeight equals the viewport', { scrollHeight: 844, top: 0 }, 0],
+        ['scrollHeight smaller than the viewport', { scrollHeight: 300, top: 0 }, 0],
+        ['empty document, zero-height viewport', { scrollHeight: 0, top: 0, innerHeight: 0 }, 0],
+        ['scroll offset NaN', { scrollHeight: 5844, top: NaN }, 0],
+        ['scroll offset Infinity', { scrollHeight: 5844, top: Infinity }, 0],
+        ['scrollHeight NaN', { scrollHeight: NaN, top: 100 }, 0],
+        ['scrollHeight Infinity', { scrollHeight: Infinity, top: 100 }, 0],
+        ['rubber-band above the top', { scrollHeight: 5844, top: -80 }, 0],
+        ['rubber-band past the bottom', { scrollHeight: 5844, top: 5090 }, 1]
+      ];
+      for (const [name, page, expected] of cases) {
+        const tb = openToolbar(a, {}, (env) => {
+          windowPage(env, page);
+          if (page.innerHeight !== undefined) env.sandbox.innerHeight = page.innerHeight;
+        });
+        const { env } = tb;
+        assertEqual(progressOf(env), expected, `${name}: progress on open`);
+        scrollWindow(env);
+        env.frame();
+        assertEqual(progressOf(env), expected, `${name}: progress after a scroll`);
+        tb.inst.toggle(); // play / pause must not produce bad values either
+        env.frame();
+        tb.inst.toggle();
+        env.frame();
+        assertEqual(env.rafs.size, 0, `${name}: animation frames pending`);
+        assertNoBadValues(env);
+        assertEqual(env.log.warnings, [], `${name}: warnings`);
+        tb.inst.destroy();
+      }
+    });
+
+    await check(`${a.name}: lazy-load growth while paused eases back without a one-frame snap, then settles on the true ratio`, () => {
+      const tb = openToolbar(a, {}, (env) => windowPage(env));
+      const { env } = tb;
+      const html = env.document.documentElement;
+      scrollWindow(env, 3000);
+      env.frame();
+      assertEqual(progressOf(env), 0.6, 'progress before the images load');
+      // Images below load: the page grows by 3570 px (max 8570), raw ratio 60% -> 35%
+      html.scrollHeight += 3570;
+      scrollWindow(env, 3010);
+      env.frame();
+      const target = ratio(3010, 8570);
+      const first = progressOf(env);
+      assert(first > 0.5 && first < 0.6, `expected an eased first frame between 0.5 and 0.6, got ${first} (true ratio ${target})`);
+      let prev = first;
+      let frames = 0;
+      while (env.rafs.size && frames < 200) {
+        env.frame();
+        frames++;
+        const p = progressOf(env);
+        assert(p <= prev, `progress went up while easing back (${prev} -> ${p})`);
+        assert(prev - p <= 0.08, `progress dropped ${(prev - p).toFixed(3)} in one frame`);
+        prev = p;
+      }
+      assertEqual(progressOf(env), target, 'progress after easing');
+      assert(frames >= 5 && frames <= 120, `easing took ${frames} frames`);
+      assertEqual(env.rafs.size, 0, 'animation frames pending after easing');
+
+      // Intentional jumps show the true ratio at once, even in the middle of easing
+      html.scrollHeight += 4000; // max 12570
+      scrollWindow(env, 3020);
+      env.frame();
+      assert(progressOf(env) > ratio(3020, 12570) + 0.05, 'expected easing after the second growth');
+      scrollWindow(env, 0); // status bar tap
+      env.frame();
+      assertEqual([progressOf(env), env.rafs.size], [0, 0], '[progress, pending frames] after jumping to the top');
+      scrollWindow(env, 6000); // more than a screen forward
+      env.frame();
+      assertEqual(progressOf(env), ratio(6000, 12570), 'progress after a long jump forward');
+      html.scrollHeight += 6000; // max 18570
+      scrollWindow(env, 6010);
+      env.frame();
+      assert(progressOf(env) > ratio(6010, 18570) + 0.05, 'expected easing after the third growth');
+      scrollWindow(env, 18570); // scrollbar dragged to the bottom
+      env.frame();
+      assertEqual([progressOf(env), env.rafs.size], [1, 0], '[progress, pending frames] after jumping to the bottom');
+      html.scrollHeight += 10000; // infinite feed at the bottom: max 28570
+      scrollWindow(env, 18575);
+      env.frame();
+      const eased = progressOf(env);
+      assert(eased > 0.9, `expected easing down from 100%, got ${eased}`);
+      scrollWindow(env, 18375); // scrolling up shows the true ratio at once
+      env.frame();
+      assertEqual([progressOf(env), env.rafs.size], [ratio(18375, 28570), 0], '[progress, pending frames] after scrolling up');
+      assertNoBadValues(env);
+    });
+
+    await check(`${a.name}: while playing, progress comes from the scroll loop (one animation frame loop) and eases through lazy-load growth`, () => {
+      const tb = openToolbar(a, { speed: 2 }, (env) => windowPage(env, { top: 3000 }));
+      const { env } = tb;
+      const html = env.document.documentElement;
+      assertEqual(progressOf(env), 0.6, 'initial progress');
+      tb.inst.toggle();
+      assertEqual(env.rafs.size, 1, 'animation frames after play');
+      let prev = 0.6;
+      for (let i = 0; i < 60; i++) {
+        scrollWindow(env); // the browser's scroll event for the loop's own scrolling
+        assertEqual(env.rafs.size, 1, 'a scroll event while playing must not add an animation frame');
+        env.frame();
+        const p = progressOf(env);
+        assert(p >= prev, `progress went backwards while playing (${prev} -> ${p})`);
+        prev = p;
+      }
+      assert(env.sandbox.pageYOffset > 3100, 'auto-scroll did not move the page');
+      assertEqual(prev, ratio(env.sandbox.pageYOffset, 5000), 'progress while playing');
+      html.scrollHeight += 3570;
+      let frames = 0;
+      for (; frames < 150; frames++) {
+        env.frame();
+        const p = progressOf(env);
+        assert(prev - p <= 0.08, `progress dropped ${(prev - p).toFixed(3)} in one frame while playing`);
+        prev = p;
+        if (Math.abs(p - ratio(env.sandbox.pageYOffset, 8570)) <= 0.001) break;
+      }
+      assert(frames >= 5 && frames < 150, `easing while playing took ${frames} frames`);
+      assertEqual(env.rafs.size, 1, 'animation frames while playing');
+      tb.inst.toggle();
+      assertEqual(env.rafs.size, 0, 'animation frames after pause');
+      assertEqual(env.log.warnings, [], 'warnings');
+    });
+
+    await check(`${a.name}: no animation frame stays scheduled while paused once settled`, () => {
+      const tb = openToolbar(a, {}, (env) => windowPage(env));
+      const { env } = tb;
+      assertEqual(env.rafs.size, 0, 'after opening');
+      env.advance(5000); // idle long enough to dim
+      assertEqual(env.rafs.size, 0, 'after idling');
+      scrollWindow(env, 1000);
+      env.frame();
+      env.frame();
+      assertEqual(env.rafs.size, 0, 'after a scroll');
+      tb.inst.toggle();
+      for (let i = 0; i < 20; i++) {
+        env.frame();
+        assertEqual(env.rafs.size, 1, 'exactly one animation frame loop while playing');
+      }
+      tb.inst.toggle();
+      assertEqual(env.rafs.size, 0, 'after pause');
+      for (let i = 0; i < 5; i++) env.frame();
+      env.advance(5000);
+      assertEqual(env.rafs.size, 0, 'paused and idle');
+      env.document.hidden = true;
+      tb.fire(env.document, 'visibilitychange', { bubbles: false });
+      env.document.hidden = false;
+      tb.fire(env.document, 'visibilitychange', { bubbles: false });
+      env.frame();
+      assertEqual(env.rafs.size, 0, 'after the page became visible again');
+      click(env, 'Collapse');
+      env.frame();
+      click(env, 'Paused, Expand controls');
+      env.frame();
+      assertEqual(env.rafs.size, 0, 'after collapsing and expanding');
+    });
+
+    await check(`${a.name}: destroy() removes the progress listeners and cancels a pending progress frame`, () => {
+      for (const when of ['frame pending', 'easing', 'playing']) {
+        const tb = openToolbar(a, {}, (env) => windowPage(env));
+        const { env } = tb;
+        scrollWindow(env, 3000);
+        env.frame();
+        if (when === 'easing') {
+          env.document.documentElement.scrollHeight += 3570;
+          scrollWindow(env, 3010);
+          env.frame();
+        } else if (when === 'playing') {
+          tb.inst.toggle();
+          env.frame();
+        } else {
+          scrollWindow(env, 3100);
+        }
+        assertEqual(env.rafs.size, 1, `${when}: animation frames before destroy`);
+        const pending = [...env.rafs.values()];
+        tb.inst.destroy();
+        assertEqual([env.rafs.size, env.activeListeners(), env.timers.size], [0, 0, 0], `${when}: [animation frames, listeners, timers] after destroy`);
+        assert(!env.host(), `${when}: host still attached`);
+        pending.forEach((fn) => fn(0)); // a frame the browser had already started must be harmless
+        scrollWindow(env, 100);
+        tb.fire(env.windowTarget, 'resize', { bubbles: false });
+        env.advance(1000);
+        assertEqual([env.rafs.size, env.timers.size], [0, 0], `${when}: [animation frames, timers] after later events`);
+        assertEqual(env.log.warnings, [], `${when}: warnings`);
+      }
     });
   }
 
