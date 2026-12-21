@@ -21,6 +21,10 @@ const LAUNCH_LINE = /^([ \t]*)const LAUNCH_MODE = 'manual';[ \t]*$/gm;
 const COMPLETION_LINE = /^([ \t]*)if \(LAUNCH_MODE === 'manual' && typeof completion === 'function'\) completion\(\);[ \t]*$/gm;
 const CSS_BLOCK = /const CSS = `([^`]*)`;/g;
 
+// Raw GitHub URL of the generated userscript on `main`: userscript managers (Userscripts, Stay)
+// read @updateURL / @downloadURL to check for and install new versions.
+export const USERSCRIPT_RAW_URL = `https://raw.githubusercontent.com/nexxus61/safari-auto-scroll/main/${USERSCRIPT_FILE}`;
+
 export class BuildError extends Error {}
 
 function fail(message) {
@@ -134,6 +138,8 @@ function userscriptHeader(version) {
     ['grant', 'none'],
     ['noframes', ''],
     ['homepageURL', 'https://github.com/nexxus61/safari-auto-scroll'],
+    ['updateURL', USERSCRIPT_RAW_URL],
+    ['downloadURL', USERSCRIPT_RAW_URL],
     ['license', 'MIT']
   ];
   const lines = meta.map(([k, v]) => `// @${k.padEnd(12)} ${v}`.trimEnd());

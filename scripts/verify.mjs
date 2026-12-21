@@ -3,7 +3,8 @@
 //
 //   1. Syntax of auto-scroll.js, bookmarklet.js (without `javascript:`) and auto-scroll.user.js
 //   2. bookmarklet.js format: `javascript:void(...);`, one line, no raw `#`, URL-safe
-//   3. auto-scroll.user.js metadata block, whitelist guard and no completion() call
+//   3. auto-scroll.user.js metadata block (incl. exact @updateURL / @downloadURL), whitelist guard
+//      and no completion() call
 //   4. The generated files are up to date with auto-scroll.js (`npm run build`)
 //   5. Runtime checks: each file is executed in a sandbox with a small fake DOM
 //      (v1.1 toggle behavior, completion(), storage schema + v1.1 migration,
@@ -16,10 +17,13 @@
 //   8. Phase 4, run against all three files: per-site auto-open pin ("Auto On" / "Auto Off" status),
 //      bookmarklet pin -> userscript unlock, close tap vs long press, auto-launch Silent Start / last used
 //      state, SPA navigation (pathname only, detached containers), history wrapper cleanup and chaining
+//   9. v2.0.0 release readiness: versions in sync, auto-update URLs point at the published raw file,
+//      no network APIs or remote URLs in the in-page JavaScript, settings stored in localStorage only,
+//      README documents v2.0.0, all three install options and links that resolve
 //
 // Usage: npm run verify   (Node built-ins + terser only)
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import { minify } from 'terser';
@@ -29,6 +33,9 @@ const STORAGE_KEY = 'mwAutoScroll.v1';
 const INSTANCE_KEY = '__mwAutoScrollInstance__';
 const HOST_TAG = 'mw-autoscroll-host';
 const BOOKMARKLET_PREFIX = 'javascript:';
+const RELEASE_VERSION = '2.0.0';
+const USERSCRIPT_RAW_URL = 'https://raw.githubusercontent.com/nexxus61/safari-auto-scroll/main/auto-scroll.user.js';
+const ROUTINEHUB_URL = 'https://routinehub.co/shortcut/27329/';
 
 let failures = 0;
 let passes = 0;
@@ -706,6 +713,8 @@ async function main() {
     grant: 'none',
     noframes: '',
     homepageURL: 'https://github.com/nexxus61/safari-auto-scroll',
+    updateURL: USERSCRIPT_RAW_URL,
+    downloadURL: USERSCRIPT_RAW_URL,
     license: 'MIT'
   };
   await check('starts with a complete ==UserScript== metadata block', () => {
@@ -725,6 +734,17 @@ async function main() {
       assert(meta[k] === v, `@${k} is ${JSON.stringify(meta[k])}, expected ${JSON.stringify(v)}`);
     }
     assert(meta.version === pkg.version, `@version ${meta.version} does not match package.json ${pkg.version}`);
+  });
+  await check('has exact @updateURL and @downloadURL headers (auto-update from GitHub Raw)', () => {
+    const lines = userscript.split('\n');
+    const block = lines.slice(0, lines.indexOf('// ==/UserScript==') + 1);
+    for (const key of ['updateURL', 'downloadURL']) {
+      const expected = `// @${key.padEnd(12)} ${USERSCRIPT_RAW_URL}`;
+      const inBlock = block.filter((line) => line === expected).length;
+      const anywhere = lines.filter((line) => /^\/\/ @/.test(line) && line.startsWith(`// @${key} `)).length;
+      assert(inBlock === 1, `expected the line ${JSON.stringify(expected)} once in the metadata block, found ${inBlock}`);
+      assert(anywhere === 1, `@${key} must appear exactly once, found ${anywhere}`);
+    }
   });
   await check('whitelist guard reads localStorage "mwAutoScroll.v1" before the core runs', () => {
     const guard = userscript.indexOf(`window.localStorage.getItem("${STORAGE_KEY}")`);
@@ -2374,6 +2394,64 @@ async function main() {
       assert(!ownMethod(env.sandbox.history, 'pushState') && !ownMethod(env.sandbox.history, 'replaceState'), 'history wrapped');
       assertEqual(env.windowTarget._listeners.length, 0, 'window listeners');
     }
+  });
+
+  section(`12. v${RELEASE_VERSION} release readiness`);
+  await check(`package.json, package-lock.json and @version are all ${RELEASE_VERSION}`, () => {
+    const lock = JSON.parse(read('package-lock.json'));
+    const metaVersion = (/^\/\/ @version\s+(\S+)$/m.exec(userscript) || [])[1];
+    assertEqual(
+      [pkg.version, lock.version, lock.packages && lock.packages[''] && lock.packages[''].version, metaVersion],
+      [RELEASE_VERSION, RELEASE_VERSION, RELEASE_VERSION, RELEASE_VERSION],
+      '[package.json, package-lock.json, lock packages[""], @version]'
+    );
+  });
+  await check(`auto-update URLs point at ${USERSCRIPT_FILE} on the repository's main branch`, () => {
+    const repo = /github\.com\/([^/]+\/[^/.]+)(?:\.git)?$/.exec((pkg.repository && pkg.repository.url) || '');
+    assert(repo, `cannot read owner/repo from package.json repository.url ${JSON.stringify(pkg.repository)}`);
+    assertEqual(USERSCRIPT_RAW_URL, `https://raw.githubusercontent.com/${repo[1]}/main/${USERSCRIPT_FILE}`, 'raw URL');
+    assertEqual(pkg.homepage, `https://github.com/${repo[1]}`, 'package.json homepage');
+  });
+  for (const a of artifacts) {
+    await check(`${a.name}: no network APIs or remote URLs in the code (comments ignored)`, async () => {
+      const code = (await minify(a.code, { compress: false, mangle: false, format: { comments: false } })).code;
+      const network = /\b(fetch|XMLHttpRequest|WebSocket|EventSource|sendBeacon|importScripts|RTCPeerConnection|Worker|SharedWorker|Image)\b|\.src\b|\bimport\s*\(|\bwindow\.open\b|\.(href|action)\s*=/.exec(code);
+      assert(!network, `network-capable code found: ${network && JSON.stringify(code.slice(Math.max(0, network.index - 30), network.index + 30))}`);
+      const urls = [...new Set(code.match(/\b(?:https?|wss?):\/\/[^\s'"`)\\]+/g) || [])];
+      assertEqual(urls, ['http://www.w3.org/2000/svg'], 'URLs in code (only the SVG namespace is allowed)');
+    });
+    await check(`${a.name}: settings are stored in localStorage only (no cookies, sessionStorage or IndexedDB)`, async () => {
+      const code = (await minify(a.code, { compress: false, mangle: false, format: { comments: false } })).code;
+      const other = /\b(cookie|sessionStorage|indexedDB|caches)\b/.exec(code);
+      assert(!other, `found ${other && other[0]}`);
+      assert(code.includes('localStorage'), 'localStorage not used');
+    });
+  }
+  const readme = read('README.md');
+  await check(`README.md documents v${RELEASE_VERSION} and the three install options`, () => {
+    const required = [
+      `v${RELEASE_VERSION}`,
+      ROUTINEHUB_URL,
+      `(./${BOOKMARKLET_FILE})`,
+      USERSCRIPT_RAW_URL,
+      '@updateURL',
+      '@downloadURL',
+      'Option 1',
+      'Option 2',
+      'Option 3',
+      'localStorage'
+    ];
+    const missing = required.filter((text) => !readme.includes(text));
+    assert(!missing.length, `missing: ${missing.join(', ')}`);
+  });
+  await check('README.md relative links resolve to files in the repository', () => {
+    const links = [...readme.matchAll(/\]\(\.\/([^)#?\s]+)\)/g)].map((m) => m[1]);
+    assert(links.length > 0, 'no relative links found');
+    for (const file of [SOURCE_FILE, BOOKMARKLET_FILE, USERSCRIPT_FILE, 'LICENSE']) {
+      assert(links.includes(file), `README.md does not link ./${file}`);
+    }
+    const broken = links.filter((file) => !existsSync(join(ROOT, file)));
+    assert(!broken.length, `broken links: ${broken.join(', ')}`);
   });
 
   console.log(`\n${failures ? 'FAILED' : 'OK'}: ${passes} passed, ${failures} failed`);
