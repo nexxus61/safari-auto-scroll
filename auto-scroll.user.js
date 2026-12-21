@@ -1,0 +1,1302 @@
+// ==UserScript==
+// @name         Auto-Scroll for Safari
+// @namespace    https://github.com/nexxus61/safari-auto-scroll
+// @version      2.0.0
+// @description  Floating frosted-glass auto-scroll toolbar for Safari on iOS & iPadOS with per-site auto-open.
+// @author       Nexxus
+// @match        *://*/*
+// @run-at       document-idle
+// @grant        none
+// @noframes
+// @homepageURL  https://github.com/nexxus61/safari-auto-scroll
+// @license      MIT
+// ==/UserScript==
+
+// GENERATED FILE - do not edit. Built from auto-scroll.js by `npm run build`.
+
+(() => {
+  'use strict';
+
+  // ---- Scenario A (whitelist): run only on sites where auto-open is enabled ----
+  // Reads localStorage only. When auto-open is off, or storage is missing, blocked or invalid,
+  // this returns before touching the DOM: no Shadow DOM, no event listeners, no mutations.
+  // A record without a boolean `hasCustomized` is a v1.1 record, which never auto-opens.
+  let autoOpen = false;
+  try {
+    const raw = window.localStorage.getItem("mwAutoScroll.v1");
+    const saved = raw ? JSON.parse(raw) : null;
+    autoOpen = !!saved && typeof saved === 'object' && saved.autoOpen === true && typeof saved.hasCustomized === 'boolean';
+  } catch (_) {
+    autoOpen = false;
+  }
+  if (!autoOpen) return;
+
+  // ---- Existing-instance guard ----
+  // The user may have opened the toolbar (bookmarklet / Shortcut) before document-idle:
+  // leave it alone instead of toggling it closed. The host check covers other JS worlds.
+  try {
+    if (window.__mwAutoScrollInstance__) return;
+    if (document.querySelector("mw-autoscroll-host")) return;
+  } catch (_) {
+    return;
+  }
+
+  // ---- Core: auto-scroll.js (launch mode 'auto') ----
+(() => {
+  'use strict';
+
+  // ---- Launch mode (build hook) ----
+  // 'manual': started by the Apple Shortcut or the bookmarklet. Toggles the toolbar open/closed (v1.1 behavior).
+  // 'auto'  : started by the userscript (auto-open). Never closes an open toolbar and never calls completion().
+  // scripts/build.mjs rewrites this exact line for auto-scroll.user.js, so keep it on a single line.
+  const LAUNCH_MODE = 'auto';
+
+  const INSTANCE_KEY = '__mwAutoScrollInstance__';
+  const HOST_TAG = 'mw-autoscroll-host';
+  const DESTROY_EVENT = 'mwautoscroll:destroy';
+  let instance = null;
+
+  try {
+    // ---- Toggle (single instance / singleton) ----
+    const prev = window[INSTANCE_KEY];
+    if (prev && typeof prev.destroy === 'function') {
+      if (LAUNCH_MODE === 'manual') prev.destroy(); // An auto launch leaves an open toolbar untouched
+      return;
+    }
+    // If an instance was created in a different JS context, close it via the DOM
+    const orphan = document.querySelector(HOST_TAG);
+    if (orphan) {
+      if (LAUNCH_MODE === 'manual') {
+        try { orphan.dispatchEvent(new CustomEvent(DESTROY_EVENT)); } catch (_) {}
+        try { if (orphan.isConnected) orphan.remove(); } catch (_) {}
+      }
+      return;
+    }
+    instance = createAutoScroll({ launchMode: LAUNCH_MODE });
+    window[INSTANCE_KEY] = instance;
+  } catch (err) {
+    try { if (instance) instance.destroy(); } catch (_) {}
+    try { console.warn('[AutoScroll] failed to initialize:', err); } catch (_) {}
+  } finally {
+    // Apple Shortcuts: tells the "Run JavaScript on Webpage" action that the script finished.
+    // scripts/build.mjs removes the next line from auto-scroll.user.js, so keep it on a single line.
+    // (userscript build: the Apple Shortcuts completion call is omitted here)
+  }
+
+  function createAutoScroll(options) {
+    // ================= SETTINGS =================
+    const AUTO_START = false;              // Set to true to start scrolling as soon as the script runs
+    const SLOWDOWN_FACTOR = 1.75;          // All profiles (and manual speeds) are divided by this factor
+    const BASE_PX_PER_SEC = 360 / SLOWDOWN_FACTOR; // 1.0x ≈ 205.7 px/s (previously 360 px/s)
+    const MIN_SPEED = 0.1;
+    const MAX_SPEED = 10.0;
+    const SPEED_STEP = 0.1;
+    const PROFILES = [
+      { key: 'slow', label: 'Slow', value: 0.5 },
+      { key: 'normal', label: 'Normal', value: 1.0 },
+      { key: 'fast', label: 'Fast', value: 2.0 }
+    ];
+    const LAYOUTS = ['horizontal', 'vertical'];
+    const STORAGE_KEY = 'mwAutoScroll.v1'; // Unchanged since v1.1 so saved per-site settings carry over
+    const SCHEMA_VERSION = 2;              // v2 adds autoOpen + hasCustomized to the same record
+    const MAX_DT = 0.05;
+    const START_EASE_MS = 500;
+    const CHANGE_EASE_MS = 400;
+    const TOUCH_COOLDOWN_MS = 250;
+    const DBL_TAP_MS = 300;
+    const DBL_TAP_DIST = 30;
+    const TAP_MOVE_TOLERANCE = 10;
+    const TAP_MAX_HOLD_MS = 500;
+    const DRAG_THRESHOLD = 6;
+    const IDLE_MS = 3500;
+    const EDGE = 8;
+    const BOTTOM_TOLERANCE = 2;
+    const BOTTOM_CONFIRM_MS = 500;
+    const STUCK_CONFIRM_MS = 1200;
+    const MIN_CONTAINER_RATIO = 0.6;
+    const PEN_DEDUPE_MS = 700;
+
+    // How this instance was started: 'manual' (Shortcut / bookmarklet) or 'auto' (userscript auto-open).
+    // Both modes currently start identically; this is the hook for auto-open specific start behavior.
+    const LAUNCH = options && options.launchMode === 'auto' ? 'auto' : 'manual';
+
+    const now = () => performance.now();
+    const noop = () => {};
+
+    const CSS = `
+:host { all: initial; }
+*, *::before, *::after { box-sizing: border-box; }
+.wrap {
+  position: fixed; left: 0; top: 0;
+  width: max-content;
+  pointer-events: auto;
+  touch-action: none;
+  -webkit-user-select: none; user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
+  font-size: 14px; line-height: 1; color: #fff;
+  opacity: 1;
+  transition: opacity .5s ease;
+}
+.wrap.dim { opacity: .25; }
+.wrap.dragging { opacity: 1; transition: none; }
+.bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
+  padding: 5px;
+  max-width: calc(100vw - 16px);
+  border-radius: 18px;
+  background: rgba(24, 24, 28, .6);
+  -webkit-backdrop-filter: blur(20px) saturate(170%);
+  backdrop-filter: blur(20px) saturate(170%);
+  border: 1px solid rgba(255, 255, 255, .14);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .35), inset 0 1px 0 rgba(255, 255, 255, .08);
+}
+.wrap.collapsed .bar { display: none; }
+.grip {
+  flex: none; width: 24px; height: 38px;
+  display: flex; align-items: center; justify-content: center;
+  color: rgba(255, 255, 255, .42);
+  cursor: grab;
+}
+.wrap.dragging .grip { cursor: grabbing; }
+.sep { flex: none; width: 1px; height: 22px; margin: 0 2px; background: rgba(255, 255, 255, .16); }
+svg { display: block; pointer-events: none; }
+button {
+  -webkit-appearance: none; appearance: none;
+  flex: none; margin: 0; padding: 0 10px;
+  min-width: 38px; height: 38px;
+  border: 0; border-radius: 12px; outline: none;
+  background: rgba(255, 255, 255, .09);
+  color: #fff; font: inherit;
+  display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color .18s ease, transform .12s ease, box-shadow .25s ease, color .18s ease;
+}
+button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
+.play { min-width: 46px; background: #0a84ff; }
+.play:active { background: #3d9bff; }
+.wrap.is-playing .play { background: #ff9f0a; }
+.wrap.is-playing .play:active { background: #ffb340; }
+.i-pause { display: none; }
+.wrap.is-playing .i-play { display: none; }
+.wrap.is-playing .i-pause { display: block; }
+.seg { flex: none; display: flex; gap: 2px; padding: 2px; border-radius: 13px; background: rgba(0, 0, 0, .25); }
+.seg button {
+  height: 34px; min-width: 34px; padding: 0 11px;
+  border-radius: 10px; background: transparent;
+  color: rgba(255, 255, 255, .78);
+  font-size: 13px; font-weight: 600; letter-spacing: .1px;
+}
+.seg button.active { background: rgba(255, 255, 255, .95); color: #111; box-shadow: 0 1px 4px rgba(0, 0, 0, .3); }
+.step { padding: 0; }
+.layout { padding: 0; }
+.speed {
+  flex: none; min-width: 56px; text-align: center;
+  font-size: 15px; font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+.close:active { background: rgba(255, 69, 58, .65); }
+.fab {
+  display: none;
+  width: 50px; height: 50px; min-width: 50px; padding: 0;
+  border-radius: 50%;
+  background: rgba(24, 24, 28, .62);
+  -webkit-backdrop-filter: blur(20px) saturate(170%);
+  backdrop-filter: blur(20px) saturate(170%);
+  border: 1px solid rgba(255, 255, 255, .16);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .35);
+  color: rgba(255, 255, 255, .92);
+}
+.wrap.collapsed .fab { display: inline-flex; }
+.wrap.is-playing .fab { color: #30d158; box-shadow: 0 0 0 2.5px #30d158, 0 8px 24px rgba(0, 0, 0, .35); }
+.fab:active { transform: scale(.92); }
+
+/* ---- Layout toggle icon: shows the layout it will switch TO ---- */
+.i-layout-h { display: none; }
+.wrap.is-vertical .i-layout-v { display: none; }
+.wrap.is-vertical .i-layout-h { display: block; }
+
+/* ---- Vertical layout ---- */
+.wrap.is-vertical .bar {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: center;
+  max-width: none;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.wrap.is-vertical .grip { width: 38px; height: 16px; }
+.wrap.is-vertical .grip-icon { transform: rotate(90deg); }
+.wrap.is-vertical .sep { width: 26px; height: 1px; margin: 2px 0; }
+.wrap.is-vertical .seg { flex-direction: column; align-self: stretch; }
+.wrap.is-vertical .seg button { width: 100%; padding: 0 7px; font-size: 12px; }
+.wrap.is-vertical .speed { min-width: 0; padding: 5px 0; font-size: 14px; }
+`;
+
+    const STROKE = { fill: 'none', stroke: 'currentColor', 'stroke-width': '2.2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' };
+    const SHAPE = {
+      play: [['path', { d: 'M8 5.2v13.6c0 .8.9 1.3 1.6.9l10.3-6.8c.6-.4.6-1.4 0-1.8L9.6 4.3C8.9 3.9 8 4.4 8 5.2z', fill: 'currentColor' }]],
+      pause: [
+        ['rect', { x: '6', y: '4.5', width: '4', height: '15', rx: '1.3', fill: 'currentColor' }],
+        ['rect', { x: '14', y: '4.5', width: '4', height: '15', rx: '1.3', fill: 'currentColor' }]
+      ],
+      minus: [['path', Object.assign({ d: 'M5 12h14' }, STROKE)]],
+      plus: [['path', Object.assign({ d: 'M12 5v14M5 12h14' }, STROKE)]],
+      layoutH: [
+        ['rect', Object.assign({ x: '2.5', y: '8', width: '19', height: '8', rx: '2.6' }, STROKE)],
+        ['circle', { cx: '7.5', cy: '12', r: '1.2', fill: 'currentColor' }],
+        ['circle', { cx: '12', cy: '12', r: '1.2', fill: 'currentColor' }],
+        ['circle', { cx: '16.5', cy: '12', r: '1.2', fill: 'currentColor' }]
+      ],
+      layoutV: [
+        ['rect', Object.assign({ x: '8', y: '2.5', width: '8', height: '19', rx: '2.6' }, STROKE)],
+        ['circle', { cx: '12', cy: '7.5', r: '1.2', fill: 'currentColor' }],
+        ['circle', { cx: '12', cy: '12', r: '1.2', fill: 'currentColor' }],
+        ['circle', { cx: '12', cy: '16.5', r: '1.2', fill: 'currentColor' }]
+      ],
+      collapse: [['path', Object.assign({ d: 'M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5' }, STROKE)]],
+      close: [['path', Object.assign({ d: 'M6.5 6.5l11 11M17.5 6.5l-11 11' }, STROKE)]],
+      grip: [
+        ['circle', { cx: '9', cy: '6', r: '1.6', fill: 'currentColor' }],
+        ['circle', { cx: '15', cy: '6', r: '1.6', fill: 'currentColor' }],
+        ['circle', { cx: '9', cy: '12', r: '1.6', fill: 'currentColor' }],
+        ['circle', { cx: '15', cy: '12', r: '1.6', fill: 'currentColor' }],
+        ['circle', { cx: '9', cy: '18', r: '1.6', fill: 'currentColor' }],
+        ['circle', { cx: '15', cy: '18', r: '1.6', fill: 'currentColor' }]
+      ]
+    };
+
+    // ================= STATE =================
+    let destroyed = false;
+    const listeners = [];
+    const timers = new Set();
+    const tempStyles = [];
+    const actions = new Map();
+
+    let host = null, root = null, wrap = null, btnPlay = null, btnLayout = null, fab = null, speedLabel = null;
+    const profileButtons = [];
+
+    const state = loadSettings();
+    let playing = false;
+    let target = null;
+    let retargeted = false;
+    let rafId = 0, lastTs = 0, accumulator = 0;
+    let tween = { from: 0, to: 0, start: 0, dur: 0 };
+    let touching = false, cooldownUntil = 0, wasBlocked = false;
+    let bottomSince = 0, stuckSince = 0;
+    let tap = null, lastTap = null;
+    let drag = null, suppressClickUntil = 0;
+    let penPress = null, penFiredBtn = null, penFiredAt = 0;
+    let idleTimer = 0, resizeTimer = 0, orientTimer = 0, labelTimer = 0;
+    let labelOverride = null;
+    let wakeLock = null, wakePending = false;
+
+    const api = {
+      destroy,
+      toggle: () => togglePlay(),
+      launchMode: LAUNCH,
+      getSettings: () => Object.assign({}, state) // Read-only snapshot of this site's settings
+    };
+
+    try {
+      buildUI();
+      bindEvents();
+      prepareDocumentStyles();
+      updateOrientation();
+      updateUI();
+      clampAndApply();
+      wake();
+      if (AUTO_START) play();
+    } catch (err) {
+      destroy();
+      throw err;
+    }
+    return api;
+
+    // ================= HELPERS =================
+    function on(t, type, fn, opts) {
+      if (!t || typeof t.addEventListener !== 'function') return;
+      t.addEventListener(type, fn, opts);
+      listeners.push([t, type, fn, opts]);
+    }
+
+    function later(fn, ms) {
+      const id = setTimeout(() => {
+        timers.delete(id);
+        if (!destroyed) fn();
+      }, ms);
+      timers.add(id);
+      return id;
+    }
+
+    function cancel(id) {
+      if (id) {
+        clearTimeout(id);
+        timers.delete(id);
+      }
+      return 0;
+    }
+
+    function setTempStyle(node, prop, value) {
+      if (!node || !node.style) return;
+      const known = tempStyles.some((s) => s.el === node && s.prop === prop);
+      if (!known) {
+        tempStyles.push({
+          el: node,
+          prop,
+          value: node.style.getPropertyValue(prop),
+          priority: node.style.getPropertyPriority(prop)
+        });
+      }
+      node.style.setProperty(prop, value, 'important');
+    }
+
+    function restoreTempStyles() {
+      for (let i = tempStyles.length - 1; i >= 0; i--) {
+        const s = tempStyles[i];
+        try {
+          if (s.value) s.el.style.setProperty(s.prop, s.value, s.priority);
+          else s.el.style.removeProperty(s.prop);
+        } catch (_) {}
+      }
+      tempStyles.length = 0;
+    }
+
+    function setTouchActionIfAuto(node) {
+      if (!node || !node.style) return;
+      try {
+        const ta = getComputedStyle(node).touchAction;
+        if (!ta || ta === 'auto') setTempStyle(node, 'touch-action', 'manipulation');
+      } catch (_) {}
+    }
+
+    function clampSpeed(v) {
+      const c = Math.min(MAX_SPEED, Math.max(MIN_SPEED, v));
+      return Math.round(c * 10) / 10;
+    }
+
+    function profileKeyFor(v) {
+      const p = PROFILES.find((pr) => Math.abs(pr.value - v) < 0.001);
+      return p ? p.key : null;
+    }
+
+    // ================= PERSISTENCE =================
+    function defaultSettings() {
+      // layout: null = automatic (follows screen orientation), 'horizontal' / 'vertical' = manual choice
+      // autoOpen: open the toolbar automatically on this site (userscript whitelist)
+      // hasCustomized: the user has changed a setting on this site
+      return {
+        speed: 1.0, profile: 'normal', x: null, y: null, collapsed: false, layout: null,
+        autoOpen: false, hasCustomized: false
+      };
+    }
+
+    function loadSettings() {
+      const s = defaultSettings();
+      try {
+        const raw = window.localStorage.getItem(STORAGE_KEY);
+        if (raw) {
+          const o = JSON.parse(raw);
+          if (o && typeof o === 'object' && !Array.isArray(o)) {
+            if (typeof o.speed === 'number' && isFinite(o.speed)) s.speed = clampSpeed(o.speed);
+            if (typeof o.x === 'number' && isFinite(o.x) && typeof o.y === 'number' && isFinite(o.y)) {
+              s.x = o.x;
+              s.y = o.y;
+            }
+            if (typeof o.collapsed === 'boolean') s.collapsed = o.collapsed;
+            if (LAYOUTS.indexOf(o.layout) !== -1) s.layout = o.layout;
+            if (typeof o.hasCustomized === 'boolean') {
+              s.hasCustomized = o.hasCustomized;
+              s.autoOpen = o.autoOpen === true;
+            } else {
+              // Legacy v1.1 record: the user already configured this site, and auto-open did not exist yet
+              s.hasCustomized = true;
+              s.autoOpen = false;
+            }
+          }
+        }
+      } catch (_) {
+        return defaultSettings();
+      }
+      s.profile = profileKeyFor(s.speed);
+      return s;
+    }
+
+    function saveSettings(options) {
+      // Every save path (speed, layout, position, collapse) is a user change, so it marks the site as customized.
+      // Pass { customized: false } for a save that must not do that.
+      if (!(options && options.customized === false)) state.hasCustomized = true;
+      try {
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify({
+          v: SCHEMA_VERSION,
+          speed: state.speed,
+          profile: state.profile,
+          x: state.x,
+          y: state.y,
+          collapsed: state.collapsed,
+          layout: state.layout,
+          autoOpen: state.autoOpen,
+          hasCustomized: state.hasCustomized
+        }));
+      } catch (_) {}
+    }
+
+    // ================= UI =================
+    function el(tag, cls, attrs) {
+      const e = document.createElement(tag);
+      if (cls) e.className = cls;
+      if (attrs) for (const k in attrs) e.setAttribute(k, attrs[k]);
+      return e;
+    }
+
+    function icon(shapes, size, cls) {
+      const NS = 'http://www.w3.org/2000/svg';
+      const svg = document.createElementNS(NS, 'svg');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.setAttribute('width', String(size || 18));
+      svg.setAttribute('height', String(size || 18));
+      svg.setAttribute('aria-hidden', 'true');
+      svg.setAttribute('focusable', 'false');
+      if (cls) svg.setAttribute('class', cls);
+      shapes.forEach(([tag, attrs]) => {
+        const s = document.createElementNS(NS, tag);
+        for (const k in attrs) s.setAttribute(k, attrs[k]);
+        svg.appendChild(s);
+      });
+      return svg;
+    }
+
+    function applyStyles(r) {
+      try {
+        if ('adoptedStyleSheets' in r && typeof CSSStyleSheet === 'function' && 'replaceSync' in CSSStyleSheet.prototype) {
+          const sheet = new CSSStyleSheet();
+          sheet.replaceSync(CSS);
+          r.adoptedStyleSheets = [sheet];
+          return;
+        }
+      } catch (_) {}
+      const st = document.createElement('style');
+      st.textContent = CSS;
+      r.appendChild(st);
+    }
+
+    function guard(fn) {
+      return (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const btn = e.currentTarget;
+        // If Apple Pencil already fired this action, ignore the click that follows (prevents double firing)
+        if (penFiredBtn && btn === penFiredBtn && now() - penFiredAt < PEN_DEDUPE_MS) {
+          penFiredBtn = null;
+          return;
+        }
+        if (now() < suppressClickUntil) return;
+        wake();
+        fn();
+      };
+    }
+
+    function bindAction(btn, fn) {
+      actions.set(btn, fn);
+      on(btn, 'click', guard(fn));
+    }
+
+    function firePenAction(btn) {
+      const fn = actions.get(btn);
+      if (!fn || destroyed) return;
+      if (now() < suppressClickUntil) return;
+      penFiredBtn = btn;
+      penFiredAt = now();
+      wake();
+      fn();
+    }
+
+    function sep() {
+      return el('div', 'sep', { 'aria-hidden': 'true' });
+    }
+
+    function buildUI() {
+      host = document.createElement(HOST_TAG);
+      host.setAttribute('data-mw-autoscroll', '');
+      host.style.cssText = [
+        'all:initial!important',
+        'position:fixed!important',
+        'top:0!important',
+        'left:0!important',
+        'width:0!important',
+        'height:0!important',
+        'margin:0!important',
+        'padding:0!important',
+        'border:0!important',
+        'overflow:visible!important',
+        'display:block!important',
+        'z-index:2147483647!important',
+        'pointer-events:none!important',
+        'transform:none!important',
+        'filter:none!important',
+        'contain:none!important'
+      ].join(';');
+
+      root = host.attachShadow({ mode: 'closed' });
+      applyStyles(root);
+
+      wrap = el('div', 'wrap', { role: 'toolbar', 'aria-label': 'Auto-scroll' });
+      const bar = el('div', 'bar');
+
+      const grip = el('div', 'grip', { 'aria-hidden': 'true' });
+      grip.appendChild(icon(SHAPE.grip, 18, 'grip-icon'));
+
+      btnPlay = el('button', 'play', { type: 'button', 'aria-label': 'Play' });
+      btnPlay.appendChild(icon(SHAPE.play, 18, 'i-play'));
+      btnPlay.appendChild(icon(SHAPE.pause, 18, 'i-pause'));
+      bindAction(btnPlay, togglePlay);
+
+      const seg = el('div', 'seg');
+      PROFILES.forEach((p) => {
+        const b = el('button', 'prof', { type: 'button', 'aria-label': p.label + ' (' + p.value.toFixed(1) + 'x)' });
+        b.textContent = p.label;
+        bindAction(b, () => setSpeed(p.value));
+        profileButtons.push({ btn: b, profile: p });
+        seg.appendChild(b);
+      });
+
+      const btnMinus = el('button', 'step', { type: 'button', 'aria-label': 'Decrease speed' });
+      btnMinus.appendChild(icon(SHAPE.minus, 18));
+      bindAction(btnMinus, () => setSpeed(state.speed - SPEED_STEP));
+
+      speedLabel = el('span', 'speed', { 'aria-live': 'polite' });
+
+      const btnPlus = el('button', 'step', { type: 'button', 'aria-label': 'Increase speed' });
+      btnPlus.appendChild(icon(SHAPE.plus, 18));
+      bindAction(btnPlus, () => setSpeed(state.speed + SPEED_STEP));
+
+      btnLayout = el('button', 'layout', { type: 'button', 'aria-label': 'Switch to vertical layout' });
+      btnLayout.appendChild(icon(SHAPE.layoutV, 18, 'i-layout-v'));
+      btnLayout.appendChild(icon(SHAPE.layoutH, 18, 'i-layout-h'));
+      bindAction(btnLayout, toggleLayout);
+
+      const btnCollapse = el('button', 'collapse', { type: 'button', 'aria-label': 'Collapse' });
+      btnCollapse.appendChild(icon(SHAPE.collapse, 18));
+      bindAction(btnCollapse, () => setCollapsed(true));
+
+      const btnClose = el('button', 'close', { type: 'button', 'aria-label': 'Close' });
+      btnClose.appendChild(icon(SHAPE.close, 18));
+      bindAction(btnClose, () => destroy());
+
+      fab = el('button', 'fab', { type: 'button', 'aria-label': 'Expand controls' });
+      fab.appendChild(icon(SHAPE.play, 22, 'i-play'));
+      fab.appendChild(icon(SHAPE.pause, 22, 'i-pause'));
+      bindAction(fab, () => setCollapsed(false));
+
+      bar.append(grip, btnPlay, sep(), seg, sep(), btnMinus, speedLabel, btnPlus, sep(), btnLayout, btnCollapse, btnClose);
+      wrap.append(bar, fab);
+      root.appendChild(wrap);
+
+      (document.documentElement || document.body).appendChild(host);
+    }
+
+    function updateLayoutButton() {
+      if (!wrap || !btnLayout) return;
+      const vertical = wrap.classList.contains('is-vertical');
+      btnLayout.setAttribute('aria-label', vertical ? 'Switch to horizontal layout' : 'Switch to vertical layout');
+    }
+
+    function updateUI() {
+      if (!wrap) return;
+      wrap.classList.toggle('is-playing', playing);
+      wrap.classList.toggle('collapsed', !!state.collapsed);
+      btnPlay.setAttribute('aria-label', playing ? 'Pause' : 'Play');
+      btnPlay.setAttribute('aria-pressed', playing ? 'true' : 'false');
+      fab.setAttribute('aria-label', (playing ? 'Playing' : 'Paused') + ', Expand controls');
+      profileButtons.forEach(({ btn, profile }) => {
+        const active = state.profile === profile.key;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
+      speedLabel.textContent = labelOverride || (state.speed.toFixed(1) + 'x');
+      updateLayoutButton();
+    }
+
+    function wake() {
+      if (destroyed || !wrap) return;
+      wrap.classList.remove('dim');
+      idleTimer = cancel(idleTimer);
+      idleTimer = later(() => {
+        idleTimer = 0;
+        if (!drag && wrap) wrap.classList.add('dim');
+      }, IDLE_MS);
+    }
+
+    function showEndNotice() {
+      labelOverride = 'End';
+      updateUI();
+      labelTimer = cancel(labelTimer);
+      labelTimer = later(() => {
+        labelTimer = 0;
+        labelOverride = null;
+        updateUI();
+      }, 1800);
+    }
+
+    function setCollapsed(c) {
+      state.collapsed = !!c;
+      updateUI();
+      clampAndApply();
+      saveSettings();
+      wake();
+    }
+
+    // ================= POSITION & ORIENTATION =================
+    function viewportSize() {
+      const de = document.documentElement;
+      return {
+        w: window.innerWidth || (de ? de.clientWidth : 0),
+        h: window.innerHeight || (de ? de.clientHeight : 0)
+      };
+    }
+
+    function autoVertical() {
+      const vp = viewportSize();
+      return vp.h > vp.w;
+    }
+
+    function updateOrientation() {
+      if (!wrap) return false;
+      // A manual choice (saved per site) wins; otherwise follow the screen orientation
+      const vertical = state.layout ? state.layout === 'vertical' : autoVertical();
+      const changed = wrap.classList.contains('is-vertical') !== vertical;
+      wrap.classList.toggle('is-vertical', vertical);
+      updateLayoutButton();
+      return changed;
+    }
+
+    function toggleLayout() {
+      if (destroyed || !wrap) return;
+      const vertical = wrap.classList.contains('is-vertical');
+      // Remember where the layout button is, so it stays under the finger / pencil after the switch
+      const before = btnLayout.getBoundingClientRect();
+      state.layout = vertical ? 'horizontal' : 'vertical';
+      updateOrientation();
+      const after = btnLayout.getBoundingClientRect();
+      if (state.x != null && state.y != null) {
+        state.x += before.left - after.left;
+        state.y += before.top - after.top;
+      }
+      clampAndApply(); // Keep the bar fully inside the screen edges
+      saveSettings();
+      wake();
+    }
+
+    function measure() {
+      const r = wrap.getBoundingClientRect();
+      return { w: r.width || 50, h: r.height || 50 };
+    }
+
+    function clampPos(x, y) {
+      const s = measure();
+      const vp = viewportSize();
+      const maxX = Math.max(EDGE, vp.w - s.w - EDGE);
+      const maxY = Math.max(EDGE, vp.h - s.h - EDGE);
+      return {
+        x: Math.round(Math.min(Math.max(x, EDGE), maxX)),
+        y: Math.round(Math.min(Math.max(y, EDGE), maxY))
+      };
+    }
+
+    function applyPos() {
+      wrap.style.left = state.x + 'px';
+      wrap.style.top = state.y + 'px';
+    }
+
+    function clampAndApply() {
+      if (destroyed || !wrap) return;
+      if (state.x == null || state.y == null) {
+        const s = measure();
+        const vp = viewportSize();
+        state.x = (vp.w - s.w) / 2;
+        state.y = vp.h - s.h - 28;
+      }
+      const p = clampPos(state.x, state.y);
+      state.x = p.x;
+      state.y = p.y;
+      applyPos();
+    }
+
+    function onResize() {
+      updateOrientation();
+      clampAndApply();
+      resizeTimer = cancel(resizeTimer);
+      resizeTimer = later(() => {
+        resizeTimer = 0;
+        updateOrientation();
+        clampAndApply();
+      }, 250);
+    }
+
+    function onOrientation() {
+      updateOrientation();
+      clampAndApply();
+      orientTimer = cancel(orientTimer);
+      orientTimer = later(() => {
+        orientTimer = 0;
+        updateOrientation();
+        clampAndApply();
+      }, 400);
+    }
+
+    // ================= DRAGGING + PENCIL =================
+    function onPointerDown(e) {
+      wake();
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const t = e.target;
+      const btn = t && t.closest ? t.closest('button') : null;
+
+      // Apple Pencil: track button presses ourselves (click is unreliable with the pencil in Safari)
+      if (e.pointerType === 'pen' && btn && actions.has(btn)) {
+        penPress = { id: e.pointerId, btn, x: e.clientX, y: e.clientY, moved: false };
+        if (btn !== fab) {
+          try { btn.setPointerCapture(e.pointerId); } catch (_) {}
+        }
+      }
+
+      if (btn && btn !== fab) return; // No dragging from buttons (except the collapsed icon)
+      drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: state.x, oy: state.y, moved: false, el: t };
+      try { if (t && t.setPointerCapture) t.setPointerCapture(e.pointerId); } catch (_) {}
+    }
+
+    function onPointerMove(e) {
+      if (penPress && e.pointerId === penPress.id && !penPress.moved &&
+          Math.hypot(e.clientX - penPress.x, e.clientY - penPress.y) > DRAG_THRESHOLD) {
+        penPress.moved = true;
+      }
+
+      if (!drag || e.pointerId !== drag.id) return;
+      const dx = e.clientX - drag.sx;
+      const dy = e.clientY - drag.sy;
+      if (!drag.moved) {
+        if (Math.hypot(dx, dy) <= DRAG_THRESHOLD) return;
+        drag.moved = true;
+        wrap.classList.add('dragging');
+        wrap.classList.remove('dim');
+      }
+      const p = clampPos(drag.ox + dx, drag.oy + dy);
+      state.x = p.x;
+      state.y = p.y;
+      applyPos();
+      if (e.cancelable) e.preventDefault();
+    }
+
+    function onPointerEnd(e) {
+      if (!drag || e.pointerId !== drag.id) return;
+      const moved = drag.moved;
+      try { if (drag.el && drag.el.releasePointerCapture) drag.el.releasePointerCapture(drag.id); } catch (_) {}
+      drag = null;
+      wrap.classList.remove('dragging');
+      if (moved) {
+        suppressClickUntil = now() + 400; // Prevent an accidental click right after a drag
+        clampAndApply();
+        saveSettings();
+      }
+      wake();
+    }
+
+    function onPenUp(e) {
+      if (!penPress || e.pointerId !== penPress.id) return;
+      const p = penPress;
+      penPress = null;
+      try { p.btn.releasePointerCapture(e.pointerId); } catch (_) {}
+      if (p.moved || destroyed) return;
+      const r = p.btn.getBoundingClientRect();
+      const inside = e.clientX >= r.left - 8 && e.clientX <= r.right + 8 &&
+                     e.clientY >= r.top - 8 && e.clientY <= r.bottom + 8;
+      if (!inside) return;
+      firePenAction(p.btn);
+    }
+
+    function onPenCancel(e) {
+      if (penPress && e.pointerId === penPress.id) penPress = null;
+    }
+
+    // ================= SCROLL TARGET =================
+    function scrollingEl() {
+      return document.scrollingElement || document.documentElement || document.body;
+    }
+
+    function viewportCanScroll() {
+      const se = scrollingEl();
+      if (!se || !(se.scrollHeight > se.clientHeight + 50)) return false;
+      try {
+        const h = getComputedStyle(document.documentElement).overflowY;
+        const b = document.body ? getComputedStyle(document.body).overflowY : 'visible';
+        const v = h !== 'visible' ? h : b;
+        if (v === 'hidden' || v === 'clip') return false;
+      } catch (_) {}
+      return true;
+    }
+
+    function detectTarget(skipWindow) {
+      if (!skipWindow && viewportCanScroll()) return { type: 'window' };
+      const vp = viewportSize();
+      let best = null;
+      let bestArea = 0;
+      const nodes = document.body ? [document.body].concat(Array.from(document.body.querySelectorAll('*'))) : [];
+      for (const node of nodes) {
+        if (node === host) continue;
+        if (!(node.scrollHeight > node.clientHeight + 50)) continue;
+        let cs;
+        try { cs = getComputedStyle(node); } catch (_) { continue; }
+        const oy = cs.overflowY;
+        if (oy !== 'auto' && oy !== 'scroll' && oy !== 'overlay') continue;
+        if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+        const r = node.getBoundingClientRect();
+        const visH = Math.min(r.bottom, vp.h) - Math.max(r.top, 0);
+        const visW = Math.min(r.right, vp.w) - Math.max(r.left, 0);
+        if (visH < vp.h * MIN_CONTAINER_RATIO || visW <= 0) continue;
+        const area = visH * visW;
+        if (area > bestArea) {
+          bestArea = area;
+          best = node;
+        }
+      }
+      if (best) return { type: 'element', el: best };
+      return skipWindow ? null : { type: 'window' };
+    }
+
+    function sameTarget(a, b) {
+      return !!(a && b && a.type === b.type && a.el === b.el);
+    }
+
+    function targetIsValid() {
+      return !!(target && (target.type === 'window' || (target.el && target.el.isConnected)));
+    }
+
+    function prepareTarget(t) {
+      if (!t) return;
+      if (t.type === 'window') {
+        setTempStyle(document.documentElement, 'scroll-behavior', 'auto');
+        if (document.body) setTempStyle(document.body, 'scroll-behavior', 'auto');
+      } else if (t.el) {
+        setTempStyle(t.el, 'scroll-behavior', 'auto');
+        setTouchActionIfAuto(t.el);
+      }
+    }
+
+    function prepareDocumentStyles() {
+      setTouchActionIfAuto(document.documentElement);
+      setTouchActionIfAuto(document.body);
+    }
+
+    function getTop() {
+      if (target && target.type === 'element') return target.el.scrollTop;
+      const se = scrollingEl();
+      return window.pageYOffset || (se ? se.scrollTop : 0) || 0;
+    }
+
+    function getViewHeight() {
+      if (target && target.type === 'element') return target.el.clientHeight;
+      const se = scrollingEl();
+      return window.innerHeight || (se ? se.clientHeight : 0);
+    }
+
+    function getScrollHeight() {
+      if (target && target.type === 'element') return target.el.scrollHeight;
+      const se = scrollingEl();
+      return se ? se.scrollHeight : 0;
+    }
+
+    function scrollStep(px) {
+      if (target && target.type === 'element') target.el.scrollTop = target.el.scrollTop + px;
+      else window.scrollBy(0, px);
+    }
+
+    function isAtBottom() {
+      return getTop() + getViewHeight() >= getScrollHeight() - BOTTOM_TOLERANCE;
+    }
+
+    // ================= SPEED / EASING =================
+    function targetVelocity() {
+      return state.speed * BASE_PX_PER_SEC;
+    }
+
+    function startTween(from, to, dur, t) {
+      tween = { from, to, start: t, dur };
+    }
+
+    function currentVelocity(t) {
+      if (!playing) return 0;
+      const p = tween.dur > 0 ? Math.min(1, Math.max(0, (t - tween.start) / tween.dur)) : 1;
+      const eased = 1 - Math.pow(1 - p, 3); // ease-out cubic
+      return tween.from + (tween.to - tween.from) * eased;
+    }
+
+    function setSpeed(v) {
+      const next = clampSpeed(v);
+      if (playing) {
+        const t = now();
+        startTween(currentVelocity(t), next * BASE_PX_PER_SEC, CHANGE_EASE_MS, t);
+      }
+      state.speed = next;
+      state.profile = profileKeyFor(next);
+      saveSettings();
+      updateUI();
+    }
+
+    // ================= PLAYBACK =================
+    function play() {
+      if (destroyed || playing) return;
+      target = detectTarget(false);
+      prepareTarget(target);
+      playing = true;
+      accumulator = 0;
+      lastTs = 0;
+      bottomSince = 0;
+      stuckSince = 0;
+      wasBlocked = false;
+      retargeted = false;
+      if (labelOverride) {
+        labelOverride = null;
+        labelTimer = cancel(labelTimer);
+      }
+      startTween(0, targetVelocity(), START_EASE_MS, now());
+      acquireWakeLock();
+      updateUI();
+      if (!rafId) rafId = requestAnimationFrame(frame);
+    }
+
+    function pause() {
+      if (!playing) return;
+      playing = false;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      accumulator = 0;
+      releaseWakeLock();
+      updateUI();
+    }
+
+    function togglePlay() {
+      if (playing) pause();
+      else play();
+    }
+
+    function autoStop() {
+      pause();
+      showEndNotice();
+      wake();
+    }
+
+    function frame(ts) {
+      rafId = 0;
+      if (destroyed || !playing) return;
+
+      let dt = lastTs ? (ts - lastTs) / 1000 : 0;
+      if (dt < 0) dt = 0;
+      if (dt > MAX_DT) dt = MAX_DT;
+      lastTs = ts;
+
+      if (!targetIsValid()) {
+        target = detectTarget(false);
+        prepareTarget(target);
+      }
+
+      const blocked = touching || ts < cooldownUntil;
+      if (blocked) {
+        wasBlocked = true;
+        accumulator = 0;
+        bottomSince = 0;
+        stuckSince = 0;
+      } else {
+        if (wasBlocked) {
+          wasBlocked = false;
+          startTween(0, targetVelocity(), START_EASE_MS, ts);
+        }
+
+        accumulator += currentVelocity(ts) * dt;
+        if (accumulator >= 1) {
+          const px = Math.floor(accumulator);
+          accumulator -= px;
+          const before = getTop();
+          scrollStep(px);
+          const after = getTop();
+          if (after - before < 0.5) {
+            if (!stuckSince) stuckSince = ts;
+          } else {
+            stuckSince = 0;
+          }
+        }
+
+        if (isAtBottom()) {
+          if (!bottomSince) bottomSince = ts;
+          else if (ts - bottomSince >= BOTTOM_CONFIRM_MS) {
+            autoStop();
+            return;
+          }
+        } else {
+          bottomSince = 0;
+        }
+
+        if (stuckSince && ts - stuckSince >= STUCK_CONFIRM_MS) {
+          if (!retargeted && !isAtBottom()) {
+            retargeted = true;
+            const alt = detectTarget(target && target.type === 'window');
+            if (alt && !sameTarget(alt, target)) {
+              target = alt;
+              prepareTarget(alt);
+              stuckSince = 0;
+              accumulator = 0;
+            } else {
+              autoStop();
+              return;
+            }
+          } else {
+            autoStop();
+            return;
+          }
+        }
+      }
+
+      rafId = requestAnimationFrame(frame);
+    }
+
+    // ================= WAKE LOCK =================
+    function acquireWakeLock() {
+      if (destroyed || !playing || document.hidden || wakeLock || wakePending) return;
+      const wl = navigator.wakeLock;
+      if (!wl || typeof wl.request !== 'function') return;
+      wakePending = true;
+      let p;
+      try {
+        p = wl.request('screen');
+      } catch (_) {
+        wakePending = false;
+        return;
+      }
+      Promise.resolve(p).then((sentinel) => {
+        wakePending = false;
+        if (!sentinel) return;
+        if (destroyed || !playing || document.hidden) {
+          try {
+            const r = sentinel.release();
+            if (r && r.catch) r.catch(noop);
+          } catch (_) {}
+          return;
+        }
+        wakeLock = sentinel;
+        try {
+          sentinel.addEventListener('release', () => {
+            if (wakeLock === sentinel) wakeLock = null;
+          });
+        } catch (_) {}
+      }, () => {
+        wakePending = false;
+      }).catch(noop);
+    }
+
+    function releaseWakeLock() {
+      const s = wakeLock;
+      wakeLock = null;
+      if (!s) return;
+      try {
+        const r = s.release();
+        if (r && r.catch) r.catch(noop);
+      } catch (_) {}
+    }
+
+    function onVisibility() {
+      if (document.hidden) {
+        releaseWakeLock();
+        touching = false;
+        tap = null;
+        lastTap = null;
+      } else {
+        lastTs = 0;
+        if (playing) acquireWakeLock();
+      }
+    }
+
+    // ================= TOUCH (double tap + manual scrolling) =================
+    function isFromHost(e) {
+      if (!host) return false;
+      if (e.target === host) return true;
+      try {
+        const path = e.composedPath ? e.composedPath() : null;
+        return !!(path && path.indexOf(host) !== -1);
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function isTapTarget(node) {
+      const elm = node && node.nodeType === 1 ? node : (node && node.parentElement);
+      if (!elm) return true;
+      if (elm === host) return false;
+      try {
+        if (elm.closest('a, button, input, textarea, select, option, label, summary, video, audio, iframe, [role="button"], [role="link"], [role="slider"], [contenteditable]:not([contenteditable="false"])')) {
+          return false;
+        }
+      } catch (_) {}
+      return true;
+    }
+
+    function onTouchStart(e) {
+      if (isFromHost(e)) return;
+      touching = true;
+      if (e.touches.length !== 1) {
+        if (tap) tap.multi = true;
+        else tap = { multi: true };
+        lastTap = null;
+        return;
+      }
+      const t = e.changedTouches[0];
+      tap = {
+        x: t.clientX,
+        y: t.clientY,
+        t: now(),
+        moved: false,
+        multi: false,
+        ok: isTapTarget(e.target)
+      };
+    }
+
+    function onTouchMove(e) {
+      if (isFromHost(e)) return;
+      touching = true;
+      if (!tap || tap.multi) return;
+      const t = e.touches[0];
+      if (t && Math.hypot(t.clientX - tap.x, t.clientY - tap.y) > TAP_MOVE_TOLERANCE) {
+        tap.moved = true;
+        lastTap = null;
+      }
+    }
+
+    function onTouchEnd(e) {
+      if (isFromHost(e)) return;
+      const t0 = now();
+      const allUp = e.touches.length === 0;
+      if (allUp) {
+        touching = false;
+        cooldownUntil = t0 + TOUCH_COOLDOWN_MS;
+      }
+      const cur = tap;
+      if (allUp) tap = null;
+
+      if (!cur || cur.multi || cur.moved || !cur.ok || !allUp || e.changedTouches.length !== 1) {
+        lastTap = null;
+        return;
+      }
+      if (t0 - cur.t > TAP_MAX_HOLD_MS) {
+        lastTap = null;
+        return;
+      }
+
+      const t = e.changedTouches[0];
+      if (lastTap && t0 - lastTap.t < DBL_TAP_MS && Math.hypot(t.clientX - lastTap.x, t.clientY - lastTap.y) < DBL_TAP_DIST) {
+        lastTap = null;
+        if (e.cancelable) e.preventDefault(); // Block Safari's double-tap zoom
+        togglePlay();
+        wake();
+        return;
+      }
+      lastTap = { x: t.clientX, y: t.clientY, t: t0 };
+    }
+
+    function onTouchCancel(e) {
+      if (isFromHost(e)) return;
+      if (e.touches.length === 0) {
+        touching = false;
+        cooldownUntil = now() + TOUCH_COOLDOWN_MS;
+      }
+      tap = null;
+      lastTap = null;
+    }
+
+    function onWheel() {
+      cooldownUntil = now() + TOUCH_COOLDOWN_MS;
+    }
+
+    // ================= EVENTS =================
+    function bindEvents() {
+      const stopBubble = (e) => e.stopPropagation();
+
+      on(host, DESTROY_EVENT, () => destroy());
+
+      on(wrap, 'pointerdown', onPointerDown);
+      on(wrap, 'pointermove', onPointerMove);
+      on(wrap, 'pointerup', onPointerEnd);
+      on(wrap, 'pointerup', onPenUp);
+      on(wrap, 'pointercancel', onPointerEnd);
+      on(wrap, 'pointercancel', onPenCancel);
+      // touchmove is only blocked during an actual drag, so the pencil's micro-movements
+      // don't cancel the tap and swallow the click (touch-action: none already prevents scrolling)
+      on(wrap, 'touchmove', (e) => {
+        if (drag && drag.moved && e.cancelable) e.preventDefault();
+        e.stopPropagation();
+      }, { passive: false });
+      on(wrap, 'contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      ['pointerdown', 'pointerup', 'touchstart', 'touchend', 'touchcancel', 'mousedown', 'mouseup', 'click', 'dblclick'].forEach((type) => {
+        on(wrap, type, stopBubble);
+      });
+
+      on(window, 'touchstart', onTouchStart, { capture: true, passive: true });
+      on(window, 'touchmove', onTouchMove, { capture: true, passive: true });
+      on(window, 'touchend', onTouchEnd, { capture: true, passive: false });
+      on(window, 'touchcancel', onTouchCancel, { capture: true, passive: true });
+      on(window, 'wheel', onWheel, { capture: true, passive: true });
+
+      on(document, 'visibilitychange', onVisibility);
+      on(window, 'pagehide', () => releaseWakeLock());
+
+      on(window, 'resize', onResize);
+      on(window, 'orientationchange', onOrientation);
+      if (window.visualViewport) on(window.visualViewport, 'resize', onResize);
+    }
+
+    // ================= CLEANUP =================
+    function destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      playing = false;
+
+      if (rafId) {
+        try { cancelAnimationFrame(rafId); } catch (_) {}
+        rafId = 0;
+      }
+
+      releaseWakeLock();
+
+      timers.forEach((id) => clearTimeout(id));
+      timers.clear();
+
+      for (let i = listeners.length - 1; i >= 0; i--) {
+        const [t, type, fn, opts] = listeners[i];
+        try { t.removeEventListener(type, fn, opts); } catch (_) {}
+      }
+      listeners.length = 0;
+      actions.clear();
+
+      restoreTempStyles();
+
+      try { if (host && host.parentNode) host.parentNode.removeChild(host); } catch (_) {}
+
+      try { if (window[INSTANCE_KEY] === api) delete window[INSTANCE_KEY]; } catch (_) {}
+
+      drag = null;
+      penPress = null;
+      penFiredBtn = null;
+      tap = null;
+      lastTap = null;
+      target = null;
+    }
+  }
+})();
+})();
