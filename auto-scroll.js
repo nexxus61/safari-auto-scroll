@@ -71,6 +71,14 @@
     const STUCK_CONFIRM_MS = 1200;
     const MIN_CONTAINER_RATIO = 0.6;
     const PEN_DEDUPE_MS = 700;
+    const HOLD_DELAY_MS = 350;             // Press and hold + / - this long to start repeating
+    const HOLD_INTERVAL_MS = 80;           // Repeat interval at first
+    const HOLD_FAST_INTERVAL_MS = 45;      // Repeat interval after accelerating
+    const HOLD_ACCEL_AFTER_MS = 1200;      // Holding time before the repeat starts to accelerate
+    const HOLD_ACCEL_RAMP_MS = 800;        // The acceleration eases in over this time
+    const HOLD_SLOP = 24;                  // While repeating, moving this far off the button stops the repeat
+    const SCRUB_DEADZONE = 6;              // Movement on the speed label before scrubbing starts
+    const SCRUB_PX_PER_STEP = 15;          // Scrub distance per 0.1x step
 
     // How this instance was started: 'manual' (Shortcut / bookmarklet) or 'auto' (userscript auto-open).
     // Both modes currently start identically; this is the hook for auto-open specific start behavior.
@@ -152,10 +160,18 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 .layout { padding: 0; }
 .speed {
   flex: none; min-width: 56px; text-align: center;
+  align-self: stretch;
+  display: flex; align-items: center; justify-content: center;
+  border-radius: 10px;
   font-size: 15px; font-weight: 600;
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum" 1;
+  cursor: ew-resize;
+  touch-action: none;
+  transition: background-color .18s ease;
 }
+.speed.scrubbing { background: rgba(255, 255, 255, .18); }
+.wrap.scrubbing { opacity: 1; transition: none; }
 .close:active { background: rgba(255, 69, 58, .65); }
 .fab {
   display: none;
@@ -192,7 +208,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 .wrap.is-vertical .sep { width: 26px; height: 1px; margin: 2px 0; }
 .wrap.is-vertical .seg { flex-direction: column; align-self: stretch; }
 .wrap.is-vertical .seg button { width: 100%; padding: 0 7px; font-size: 12px; }
-.wrap.is-vertical .speed { min-width: 0; padding: 5px 0; font-size: 14px; }
+.wrap.is-vertical .speed { min-width: 0; padding: 5px 0; font-size: 14px; cursor: ns-resize; }
 `;
 
     const STROKE = { fill: 'none', stroke: 'currentColor', 'stroke-width': '2.2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' };
@@ -234,6 +250,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     const timers = new Set();
     const tempStyles = [];
     const actions = new Map();
+    const stepDirs = new Map(); // + / - button -> +1 / -1 (hold-to-repeat)
 
     let host = null, root = null, wrap = null, btnPlay = null, btnLayout = null, fab = null, speedLabel = null;
     const profileButtons = [];
@@ -249,6 +266,8 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     let tap = null, lastTap = null;
     let drag = null, suppressClickUntil = 0;
     let penPress = null, penFiredBtn = null, penFiredAt = 0;
+    let hold = null, holdBlock = null; // Hold-to-repeat on + / -, and the release click it swallows
+    let scrub = null;                  // Speed scrubbing on the speed label
     let idleTimer = 0, resizeTimer = 0, orientTimer = 0, labelTimer = 0;
     let labelOverride = null;
     let wakeLock = null, wakePending = false;
@@ -452,6 +471,12 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
           penFiredBtn = null;
           return;
         }
+        // A hold-to-repeat already stepped the speed: the click on release must not add one more step
+        if (holdBlock && holdBlock.btn === btn) {
+          const blocked = now() < holdBlock.until;
+          holdBlock = null;
+          if (blocked) return;
+        }
         if (now() < suppressClickUntil) return;
         wake();
         fn();
@@ -467,6 +492,9 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       const fn = actions.get(btn);
       if (!fn || destroyed) return;
       if (now() < suppressClickUntil) return;
+      // After a hold-to-repeat, lifting the pencil fires nothing. The block is left in place for the
+      // click Safari may still send, and the next pointerdown clears it.
+      if (holdBlock && holdBlock.btn === btn && now() < holdBlock.until) return;
       penFiredBtn = btn;
       penFiredAt = now();
       wake();
@@ -525,12 +553,14 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       const btnMinus = el('button', 'step', { type: 'button', 'aria-label': 'Decrease speed' });
       btnMinus.appendChild(icon(SHAPE.minus, 18));
       bindAction(btnMinus, () => setSpeed(state.speed - SPEED_STEP));
+      stepDirs.set(btnMinus, -1);
 
       speedLabel = el('span', 'speed', { 'aria-live': 'polite' });
 
       const btnPlus = el('button', 'step', { type: 'button', 'aria-label': 'Increase speed' });
       btnPlus.appendChild(icon(SHAPE.plus, 18));
       bindAction(btnPlus, () => setSpeed(state.speed + SPEED_STEP));
+      stepDirs.set(btnPlus, 1);
 
       btnLayout = el('button', 'layout', { type: 'button', 'aria-label': 'Switch to vertical layout' });
       btnLayout.appendChild(icon(SHAPE.layoutV, 18, 'i-layout-v'));
@@ -585,7 +615,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       idleTimer = cancel(idleTimer);
       idleTimer = later(() => {
         idleTimer = 0;
-        if (!drag && wrap) wrap.classList.add('dim');
+        if (!drag && !hold && !scrub && wrap) wrap.classList.add('dim');
       }, IDLE_MS);
     }
 
@@ -712,6 +742,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       if (e.pointerType === 'mouse' && e.button !== 0) return;
       const t = e.target;
       const btn = t && t.closest ? t.closest('button') : null;
+      holdBlock = null; // A new press starts a new interaction
 
       // Apple Pencil: track button presses ourselves (click is unreliable with the pencil in Safari)
       if (e.pointerType === 'pen' && btn && actions.has(btn)) {
@@ -721,7 +752,12 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
         }
       }
 
+      if (btn && stepDirs.has(btn)) startHold(e, btn, stepDirs.get(btn));
       if (btn && btn !== fab) return; // No dragging from buttons (except the collapsed icon)
+      if (isSpeedLabel(t)) {
+        startScrub(e); // The speed label scrubs the speed: it never moves the toolbar
+        return;
+      }
       drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: state.x, oy: state.y, moved: false, el: t };
       try { if (t && t.setPointerCapture) t.setPointerCapture(e.pointerId); } catch (_) {}
     }
@@ -730,6 +766,12 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       if (penPress && e.pointerId === penPress.id && !penPress.moved &&
           Math.hypot(e.clientX - penPress.x, e.clientY - penPress.y) > DRAG_THRESHOLD) {
         penPress.moved = true;
+      }
+
+      if (hold && e.pointerId === hold.id) onHoldMove(e);
+      if (scrub && e.pointerId === scrub.id) {
+        onScrubMove(e);
+        return;
       }
 
       if (!drag || e.pointerId !== drag.id) return;
@@ -777,6 +819,148 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 
     function onPenCancel(e) {
       if (penPress && e.pointerId === penPress.id) penPress = null;
+    }
+
+    // Ends a hold or a scrub on pointerup / pointercancel / lostpointercapture. It is bound on window
+    // (capture) as well as on the toolbar, so a release outside the toolbar also stops it at once.
+    function onControlEnd(e) {
+      const released = e.type !== 'lostpointercapture';
+      if (hold && e.pointerId === hold.id) stopHold(true, released);
+      // A hold that ended while the pointer was still down: its release click is due from now on
+      if (released && holdBlock && holdBlock.id === e.pointerId && holdBlock.pending) {
+        holdBlock.pending = false;
+        holdBlock.until = now() + PEN_DEDUPE_MS;
+      }
+      if (scrub && e.pointerId === scrub.id) stopScrub(true);
+    }
+
+    // ================= HOLD-TO-REPEAT (+ / -) =================
+    // A tap still steps once through the button's click (or the Apple Pencil path). Holding for
+    // HOLD_DELAY_MS starts repeating; once it has stepped, the click / pencil release is swallowed.
+    function startHold(e, btn, dir) {
+      if (hold || scrub) return;
+      hold = {
+        id: e.pointerId, btn, dir, x: e.clientX, y: e.clientY, mouse: e.pointerType === 'mouse',
+        t0: now(), timer: 0, steps: 0, startSpeed: state.speed
+      };
+      // Touch and pen are captured implicitly (and the pencil by penPress). A mouse is captured here,
+      // so its pointerup still reaches the toolbar when it is released off the button.
+      if (hold.mouse) {
+        try { btn.setPointerCapture(e.pointerId); } catch (_) {}
+      }
+      hold.timer = later(holdTick, HOLD_DELAY_MS);
+    }
+
+    function holdInterval(elapsed) {
+      const p = Math.min(1, Math.max(0, (elapsed - HOLD_ACCEL_AFTER_MS) / HOLD_ACCEL_RAMP_MS));
+      const eased = p * p * (3 - 2 * p); // smoothstep
+      return Math.round(HOLD_INTERVAL_MS - (HOLD_INTERVAL_MS - HOLD_FAST_INTERVAL_MS) * eased);
+    }
+
+    function holdTick() {
+      const h = hold;
+      if (!h || destroyed) return;
+      h.timer = 0;
+      h.steps++;
+      const next = clampSpeed(state.speed + h.dir * SPEED_STEP);
+      if (next !== state.speed) {
+        setSpeed(next, false); // Saved once when the hold ends
+        wake();
+      }
+      if (next === (h.dir > 0 ? MAX_SPEED : MIN_SPEED)) return; // At the limit: wait for the release
+      h.timer = later(holdTick, holdInterval(now() - h.t0));
+    }
+
+    function onHoldMove(e) {
+      const h = hold;
+      if (h.steps === 0) {
+        // Moved away before repeating started: drop the hold; the release behaves like v1.1
+        if (Math.hypot(e.clientX - h.x, e.clientY - h.y) > TAP_MOVE_TOLERANCE) {
+          if (h.mouse) {
+            try { h.btn.releasePointerCapture(h.id); } catch (_) {}
+          }
+          stopHold(true);
+        }
+        return;
+      }
+      if (!h.timer) return;
+      const r = h.btn.getBoundingClientRect();
+      const outside = e.clientX < r.left - HOLD_SLOP || e.clientX > r.right + HOLD_SLOP ||
+                      e.clientY < r.top - HOLD_SLOP || e.clientY > r.bottom + HOLD_SLOP;
+      if (outside) h.timer = cancel(h.timer); // Slid off the button: stop stepping, the release stays swallowed
+    }
+
+    // released: the pointer is up (pointerup / pointercancel). Otherwise (lost capture, page hidden,
+    // destroy) the release click is still to come, so the block waits for that pointer's release.
+    function stopHold(commit, released) {
+      const h = hold;
+      if (!h) return;
+      hold = null;
+      h.timer = cancel(h.timer);
+      if (h.steps > 0) {
+        holdBlock = { btn: h.btn, id: h.id, pending: !released, until: released ? now() + PEN_DEDUPE_MS : Infinity };
+      }
+      if (commit && state.speed !== h.startSpeed) saveSettings();
+      wake();
+    }
+
+    // ================= SPEED SCRUBBING (speed label) =================
+    // Horizontal layout: right = faster. Vertical layout: up = faster.
+    function isSpeedLabel(t) {
+      if (!t || !speedLabel) return false;
+      if (t === speedLabel) return true;
+      try { return !!(t.closest && t.closest('.speed') === speedLabel); } catch (_) { return false; }
+    }
+
+    function startScrub(e) {
+      if (scrub || hold) return;
+      scrub = {
+        id: e.pointerId, x: e.clientX, y: e.clientY,
+        vertical: wrap.classList.contains('is-vertical'),
+        base: state.speed, baseD: 0, startSpeed: state.speed, active: false
+      };
+      try { speedLabel.setPointerCapture(e.pointerId); } catch (_) {}
+    }
+
+    function onScrubMove(e) {
+      const s = scrub;
+      const d = s.vertical ? s.y - e.clientY : e.clientX - s.x;
+      if (!s.active) {
+        if (Math.abs(d) <= SCRUB_DEADZONE) return;
+        s.active = true;
+        wrap.classList.add('scrubbing');
+        speedLabel.classList.add('scrubbing');
+        wake();
+      }
+      if (e.cancelable) e.preventDefault();
+      const steps = Math.trunc((d - s.baseD) / SCRUB_PX_PER_STEP);
+      let next = Math.round(s.base * 10 + steps) / 10;
+      // Re-anchor at the limits, so reversing direction responds at once
+      if (next > MAX_SPEED) {
+        next = MAX_SPEED;
+        s.base = MAX_SPEED;
+        s.baseD = d;
+      } else if (next < MIN_SPEED) {
+        next = MIN_SPEED;
+        s.base = MIN_SPEED;
+        s.baseD = d;
+      }
+      if (next !== state.speed) {
+        setSpeed(next, false); // Saved once when the scrub ends
+        wake();
+      }
+    }
+
+    function stopScrub(commit) {
+      const s = scrub;
+      if (!s) return;
+      scrub = null;
+      try { speedLabel.releasePointerCapture(s.id); } catch (_) {}
+      if (wrap) wrap.classList.remove('scrubbing');
+      if (speedLabel) speedLabel.classList.remove('scrubbing');
+      if (s.active) suppressClickUntil = now() + 400;
+      if (commit && state.speed !== s.startSpeed) saveSettings();
+      wake();
     }
 
     // ================= SCROLL TARGET =================
@@ -891,7 +1075,8 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       return tween.from + (tween.to - tween.from) * eased;
     }
 
-    function setSpeed(v) {
+    // persist === false: hold-to-repeat and scrubbing save once when they end, not on every step
+    function setSpeed(v, persist) {
       const next = clampSpeed(v);
       if (playing) {
         const t = now();
@@ -899,7 +1084,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       }
       state.speed = next;
       state.profile = profileKeyFor(next);
-      saveSettings();
+      if (persist !== false) saveSettings();
       updateUI();
     }
 
@@ -1067,6 +1252,8 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 
     function onVisibility() {
       if (document.hidden) {
+        stopHold(true);
+        stopScrub(true);
         releaseWakeLock();
         touching = false;
         tap = null;
@@ -1185,14 +1372,20 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 
       on(wrap, 'pointerdown', onPointerDown);
       on(wrap, 'pointermove', onPointerMove);
+      // onControlEnd runs first, so a finished hold blocks the Apple Pencil release step (onPenUp)
+      on(wrap, 'pointerup', onControlEnd);
       on(wrap, 'pointerup', onPointerEnd);
       on(wrap, 'pointerup', onPenUp);
+      on(wrap, 'pointercancel', onControlEnd);
       on(wrap, 'pointercancel', onPointerEnd);
       on(wrap, 'pointercancel', onPenCancel);
-      // touchmove is only blocked during an actual drag, so the pencil's micro-movements
+      on(wrap, 'lostpointercapture', onControlEnd);
+      on(window, 'pointerup', onControlEnd, { capture: true, passive: true });
+      on(window, 'pointercancel', onControlEnd, { capture: true, passive: true });
+      // touchmove is only blocked during an actual drag or scrub, so the pencil's micro-movements
       // don't cancel the tap and swallow the click (touch-action: none already prevents scrolling)
       on(wrap, 'touchmove', (e) => {
-        if (drag && drag.moved && e.cancelable) e.preventDefault();
+        if (((drag && drag.moved) || (scrub && scrub.active)) && e.cancelable) e.preventDefault();
         e.stopPropagation();
       }, { passive: false });
       on(wrap, 'contextmenu', (e) => {
@@ -1223,6 +1416,10 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       destroyed = true;
       playing = false;
 
+      // Ends an active hold / scrub: cancels its repeat timer and saves a speed it changed (once)
+      stopHold(true);
+      stopScrub(true);
+
       if (rafId) {
         try { cancelAnimationFrame(rafId); } catch (_) {}
         rafId = 0;
@@ -1239,6 +1436,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       }
       listeners.length = 0;
       actions.clear();
+      stepDirs.clear();
 
       restoreTempStyles();
 
@@ -1249,6 +1447,9 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       drag = null;
       penPress = null;
       penFiredBtn = null;
+      hold = null;
+      holdBlock = null;
+      scrub = null;
       tap = null;
       lastTap = null;
       target = null;

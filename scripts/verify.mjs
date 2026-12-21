@@ -8,6 +8,8 @@
 //   5. Runtime checks: each file is executed in a sandbox with a small fake DOM
 //      (v1.1 toggle behavior, completion(), storage schema + v1.1 migration,
 //       userscript guards with zero DOM access, identical toolbar in all three files)
+//   6. Phase 2 speed controls, run against all three files: + / - tap and hold-to-repeat (touch,
+//      mouse, Apple Pencil), speed scrubbing on the speed label, toolbar dragging, destroy() mid-gesture
 //
 // Usage: npm run verify   (Node built-ins + terser only)
 
@@ -68,7 +70,7 @@ class FakeEvent {
     this.currentTarget = null;
   }
   preventDefault() { this.defaultPrevented = true; }
-  stopPropagation() {}
+  stopPropagation() { this._stopped = true; }
   composedPath() { return []; }
 }
 
@@ -175,7 +177,15 @@ class FakeElement extends FakeEventTarget {
     return this.shadow;
   }
   getBoundingClientRect() { return { left: 0, top: 0, right: 120, bottom: 44, width: 120, height: 44, x: 0, y: 0 }; }
-  closest() { return null; }
+  // Supports a single tag (`button`) or class (`.speed`) selector; anything else matches nothing
+  closest(sel) {
+    const m = /^(?:([a-z][a-z0-9-]*)|\.([\w-]+))$/.exec(sel);
+    if (!m) return null;
+    for (let n = this; n instanceof FakeElement && !(n instanceof FakeShadowRoot); n = n.parentNode) {
+      if (m[1] ? n.localName === m[1] : n.classList.contains(m[2])) return n;
+    }
+    return null;
+  }
   querySelectorAll() { return descendants(this); }
   setPointerCapture() {}
   releasePointerCapture() {}
@@ -233,7 +243,7 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
     timers: new Map(),
     log: null
   };
-  env.log = { documentAccess: 0, listenersAdded: 0, mutations: 0, created: 0, shadowRoots: 0, dispatched: [], warnings: [], completionCalls: 0 };
+  env.log = { documentAccess: 0, listenersAdded: 0, mutations: 0, created: 0, shadowRoots: 0, dispatched: [], warnings: [], completionCalls: 0, storageWrites: 0 };
   env.document = new FakeDocument(env);
   env.log.mutations = 0; // <html><body> setup is not a mutation by the script under test
   if (stored !== undefined) env.store.set(STORAGE_KEY, stored);
@@ -246,6 +256,7 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
     },
     setItem: (k, v) => {
       if (storage === 'getItemThrows') throw new Error('SecurityError (test)');
+      env.log.storageWrites++;
       env.store.set(k, String(v));
     },
     removeItem: (k) => env.store.delete(k)
@@ -262,7 +273,7 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
     console: { warn: (...a) => env.log.warnings.push(a.map(String).join(' ')), log() {}, error() {} },
     CustomEvent: FakeEvent,
     getComputedStyle: () => ({ touchAction: 'auto', overflowY: 'visible', display: 'block', visibility: 'visible' }),
-    setTimeout: (fn, ms) => { const id = nextTimer++; env.timers.set(id, { fn, ms }); return id; },
+    setTimeout: (fn, ms) => { const id = nextTimer++; env.timers.set(id, { fn, ms, due: clock + (ms || 0) }); return id; },
     clearTimeout: (id) => { env.timers.delete(id); },
     requestAnimationFrame: () => nextTimer++,
     cancelAnimationFrame() {},
@@ -287,6 +298,20 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
   if (completion) sandbox.completion = () => { env.log.completionCalls++; };
   sandbox.window = sandbox;
   sandbox.self = sandbox;
+
+  // Virtual time: runs due timers in order (earliest first, then creation order) and moves the clock
+  env.advance = (ms) => {
+    const end = clock + ms;
+    for (;;) {
+      let next = null;
+      for (const [id, t] of env.timers) if (t.due <= end && (!next || t.due < next[1].due)) next = [id, t];
+      if (!next) break;
+      env.timers.delete(next[0]);
+      if (next[1].due > clock) clock = next[1].due;
+      next[1].fn();
+    }
+    if (end > clock) clock = end;
+  };
 
   env.windowTarget = windowTarget;
   env.sandbox = sandbox;
@@ -359,6 +384,102 @@ function serializeToolbar(env) {
   });
   return { host: ser(host), shadowMode: host.shadow.mode, shadow: host.shadow.childNodes.map(ser) };
 }
+
+// Propagation path of a composed event: target -> ... -> shadow root -> host -> ... -> document -> window
+function eventPath(env, node) {
+  const path = [];
+  for (let n = node; n; n = n === env.document ? null : (n.parentNode || n.host || null)) path.push(n);
+  if (path[path.length - 1] === env.document) path.push(env.windowTarget);
+  return path;
+}
+
+// Dispatches a pointer-style event like a browser: capture phase from window down, the target,
+// then the bubble phase, honouring stopPropagation() (the toolbar stops pointerdown/up from bubbling)
+function dispatch(env, node, type, init) {
+  const evt = new FakeEvent(type);
+  Object.assign(evt, { bubbles: true, pointerId: 1, pointerType: 'touch', button: 0, clientX: 0, clientY: 0 }, init);
+  evt.target = node;
+  const path = eventPath(env, node);
+  const run = (t, phase) => {
+    evt.currentTarget = t;
+    for (const l of t._listeners.slice()) {
+      if (l.type !== type || !t._listeners.includes(l)) continue;
+      if ((phase === 'capture' && !l.capture) || (phase === 'bubble' && l.capture)) continue;
+      l.fn.call(t, evt);
+    }
+  };
+  for (let i = path.length - 1; i > 0 && !evt._stopped; i--) run(path[i], 'capture');
+  if (!evt._stopped) run(path[0], 'target');
+  for (let i = 1; evt.bubbles && i < path.length && !evt._stopped; i++) run(path[i], 'bubble');
+  return evt;
+}
+
+// Opens the toolbar from `artifact` with the given saved settings (autoOpen so the userscript opens too)
+function openToolbar(artifact, settings) {
+  const stored = JSON.stringify(Object.assign({
+    v: 2, speed: 1, profile: 'normal', x: 100, y: 300, collapsed: false, layout: 'horizontal', autoOpen: true, hasCustomized: true
+  }, settings));
+  const env = createEnv({ stored });
+  runIn(env, artifact.code, artifact.name);
+  const host = env.host();
+  assert(host && host.shadow, 'toolbar not opened');
+  const byClass = (c) => {
+    const n = descendants(host.shadow).find((x) => x.classList.contains(c));
+    assert(n, `.${c} not found`);
+    return n;
+  };
+  const inst = env.instance();
+  return {
+    env,
+    inst,
+    plus: findButton(env, 'Increase speed'),
+    minus: findButton(env, 'Decrease speed'),
+    label: byClass('speed'),
+    grip: byClass('grip'),
+    bar: byClass('bar'),
+    wrap: byClass('wrap'),
+    speed: () => inst.getSettings().speed,
+    pos: () => [inst.getSettings().x, inst.getSettings().y],
+    writes: () => env.log.storageWrites,
+    fire: (node, type, init) => dispatch(env, node, type, init)
+  };
+}
+
+let nextPointerId = 1;
+
+// Presses `node` with one pointer and returns controls for that pointer
+function press(tb, node, pointerType, x = 60, y = 20) {
+  const id = nextPointerId++;
+  const ev = (cx, cy) => ({ pointerId: id, pointerType, clientX: cx, clientY: cy });
+  let last = [x, y];
+  tb.fire(node, 'pointerdown', ev(x, y));
+  return {
+    id,
+    move(mx, my) {
+      last = [mx, my];
+      return tb.fire(node, 'pointermove', ev(mx, my));
+    },
+    // A browser sends pointerup, then lostpointercapture to the (implicitly) capturing element
+    release() {
+      tb.fire(node, 'pointerup', ev(...last));
+      tb.fire(node, 'lostpointercapture', ev(...last));
+    },
+    click() {
+      tb.fire(node, 'click', ev(...last));
+    }
+  };
+}
+
+// The pointers a toolbar button sees on iPad / desktop Safari
+const POINTERS = [
+  { name: 'finger', type: 'touch', click: true },
+  { name: 'mouse', type: 'mouse', click: true },
+  { name: 'Apple Pencil', type: 'pen', click: true },
+  { name: 'Apple Pencil, Safari sends no click', type: 'pen', click: false }
+];
+
+const oneDecimal = (v) => Math.round(v * 10) / 10 === v;
+const stepsBetween = (from, to) => Math.round((to - from) * 10);
 
 // ---------------------------------------------------------------------------
 // Checks
@@ -710,6 +831,356 @@ async function main() {
       assertEqual(s.listeners, shots[0].listeners, `${s.name} listener count`);
     }
   });
+
+  section('9. Runtime: Phase 2 speed controls (hold-to-repeat, speed scrubbing)');
+  for (const a of artifacts) {
+    // ---- + / - single tap ----
+    await check(`${a.name}: a single tap on + / - steps exactly 0.1x and saves once (finger, mouse, Apple Pencil)`, () => {
+      for (const kind of POINTERS) {
+        const tb = openToolbar(a);
+        const plus = press(tb, tb.plus, kind.type);
+        tb.env.advance(120);
+        plus.release();
+        if (kind.click) plus.click();
+        assertEqual(tb.speed(), 1.1, `${kind.name}: speed after tapping +`);
+        assertEqual(tb.writes(), 1, `${kind.name}: storage writes after tapping +`);
+        tb.env.advance(1000);
+        const minus = press(tb, tb.minus, kind.type);
+        tb.env.advance(120);
+        minus.release();
+        if (kind.click) minus.click();
+        assertEqual(tb.speed(), 1, `${kind.name}: speed after tapping -`);
+        assertEqual(tb.writes(), 2, `${kind.name}: storage writes after tapping -`);
+        assertEqual(tb.env.saved().speed, 1, `${kind.name}: saved speed`);
+        assertEqual(tb.env.log.warnings, [], `${kind.name}: warnings`);
+      }
+    });
+    await check(`${a.name}: quick repeated taps still step once each`, () => {
+      const tb = openToolbar(a);
+      for (let i = 0; i < 5; i++) {
+        const p = press(tb, tb.plus, 'touch');
+        tb.env.advance(80);
+        p.release();
+        p.click();
+        tb.env.advance(40);
+      }
+      assertEqual(tb.speed(), 1.5, 'speed after 5 taps');
+    });
+
+    // ---- hold-to-repeat ----
+    await check(`${a.name}: holding + repeats every ~80 ms after 350 ms, with no extra step on release`, () => {
+      for (const kind of POINTERS) {
+        const tb = openToolbar(a);
+        const p = press(tb, tb.plus, kind.type);
+        tb.env.advance(340);
+        assertEqual(tb.speed(), 1, `${kind.name}: speed before 350 ms`);
+        tb.env.advance(660); // 1 s held: steps at ~350, 430, ..., 990 ms
+        const held = tb.speed();
+        const steps = stepsBetween(1, held);
+        assert(steps >= 7 && steps <= 10, `${kind.name}: expected ~9 steps after holding 1 s, got ${steps}`);
+        assertEqual(tb.writes(), 0, `${kind.name}: storage writes while holding`);
+        assert(!tb.wrap.classList.contains('dim'), `${kind.name}: toolbar dimmed while holding`);
+        p.release();
+        if (kind.click) p.click();
+        assertEqual(tb.speed(), held, `${kind.name}: speed after release (extra step on release)`);
+        assertEqual(tb.writes(), 1, `${kind.name}: storage writes after release`);
+        assertEqual(tb.env.saved().speed, held, `${kind.name}: saved speed`);
+        tb.env.advance(1000);
+        assertEqual(tb.speed(), held, `${kind.name}: speed kept changing after release`);
+        assertEqual(tb.env.log.warnings, [], `${kind.name}: warnings`);
+      }
+    });
+    await check(`${a.name}: holding - steps down the same way`, () => {
+      for (const kind of POINTERS) {
+        const tb = openToolbar(a, { speed: 3 });
+        const p = press(tb, tb.minus, kind.type);
+        tb.env.advance(1000);
+        const held = tb.speed();
+        const steps = stepsBetween(held, 3);
+        assert(steps >= 7 && steps <= 10, `${kind.name}: expected ~9 steps down, got ${steps}`);
+        p.release();
+        if (kind.click) p.click();
+        assertEqual(tb.speed(), held, `${kind.name}: speed after release`);
+        assertEqual(tb.writes(), 1, `${kind.name}: storage writes`);
+      }
+    });
+    await check(`${a.name}: the repeat accelerates smoothly towards ~45 ms after 1.2 s and never goes faster`, () => {
+      const tb = openToolbar(a, { speed: 0.1 });
+      const p = press(tb, tb.plus, 'touch');
+      tb.env.advance(700);
+      const a0 = tb.speed();
+      tb.env.advance(500); // 700..1200 ms: 80 ms interval
+      const early = stepsBetween(a0, tb.speed());
+      tb.env.advance(1400);
+      const b0 = tb.speed();
+      tb.env.advance(500); // 2600..3100 ms: 45 ms interval
+      const late = stepsBetween(b0, tb.speed());
+      assert(early >= 5 && early <= 7, `expected ~6 steps per 500 ms at first, got ${early}`);
+      assert(late >= 9 && late <= 12, `expected ~11 steps per 500 ms after accelerating, got ${late}`);
+      assert(oneDecimal(tb.speed()), `speed ${tb.speed()} is not rounded to 0.1`);
+      p.release();
+      p.click();
+      assertEqual(tb.writes(), 1, 'storage writes');
+    });
+    await check(`${a.name}: holding stops cleanly at the 0.1x / 10.0x limits`, () => {
+      let tb = openToolbar(a, { speed: 0.5 });
+      let p = press(tb, tb.minus, 'touch');
+      tb.env.advance(2000);
+      assertEqual(tb.speed(), 0.1, 'speed held at the minimum');
+      p.release();
+      p.click();
+      assertEqual([tb.speed(), tb.env.saved().speed, tb.writes()], [0.1, 0.1, 1], '[speed, saved speed, writes]');
+
+      tb = openToolbar(a, { speed: 9.6 });
+      p = press(tb, tb.plus, 'mouse');
+      tb.env.advance(2000);
+      assertEqual(tb.speed(), 10, 'speed held at the maximum');
+      p.release();
+      p.click();
+      assertEqual([tb.speed(), tb.env.saved().speed, tb.writes()], [10, 10, 1], '[speed, saved speed, writes]');
+
+      // Already at the limit: nothing changes, so nothing is saved, and the release click is swallowed
+      tb = openToolbar(a, { speed: 10 });
+      p = press(tb, tb.plus, 'touch');
+      tb.env.advance(1000);
+      p.release();
+      p.click();
+      assertEqual([tb.speed(), tb.writes()], [10, 0], '[speed, writes] when holding + at 10.0x');
+    });
+    await check(`${a.name}: the repeat stops at once on pointercancel, lostpointercapture, a release outside the toolbar or a hidden page`, () => {
+      for (const how of ['pointercancel', 'window pointerup', 'lostpointercapture', 'page hidden']) {
+        const tb = openToolbar(a);
+        const p = press(tb, tb.plus, 'touch');
+        tb.env.advance(600);
+        const s0 = tb.speed();
+        assert(s0 > 1, `${how}: repeat did not start`);
+        const ev = { pointerId: p.id, pointerType: 'touch', clientX: 60, clientY: 20 };
+        if (how === 'window pointerup') tb.fire(tb.env.windowTarget, 'pointerup', Object.assign({}, ev, { clientX: 300, clientY: 700 }));
+        else if (how === 'page hidden') {
+          tb.env.document.hidden = true;
+          tb.fire(tb.env.document, 'visibilitychange', { bubbles: false });
+        } else tb.fire(tb.plus, how, ev);
+        const released = how === 'pointercancel' || how === 'window pointerup';
+        if (released) p.click(); // a click right after the release must not add a step
+        tb.env.advance(1500);
+        assertEqual(tb.speed(), s0, `${how}: speed kept changing`);
+        assertEqual(tb.writes(), 1, `${how}: storage writes`);
+        if (!released) {
+          // The finger is still down: lifting it later must not add a step either
+          p.release();
+          p.click();
+        }
+        assertEqual(tb.speed(), s0, `${how}: the release click added a step`);
+        assertEqual(tb.writes(), 1, `${how}: storage writes after the release`);
+        tb.env.advance(50);
+        const t = press(tb, tb.plus, 'touch'); // the next tap steps normally again
+        t.release();
+        t.click();
+        assertEqual(tb.speed(), Math.round((s0 + 0.1) * 10) / 10, `${how}: next tap`);
+      }
+    });
+    await check(`${a.name}: moving off before 350 ms drops the hold; sliding off while repeating stops it`, () => {
+      let tb = openToolbar(a);
+      let p = press(tb, tb.plus, 'touch');
+      tb.env.advance(100);
+      p.move(90, 20);
+      tb.env.advance(900);
+      assertEqual([tb.speed(), tb.writes()], [1, 0], '[speed, writes] after moving off early');
+      p.release();
+      p.click(); // v1.1: the browser's click (if any) still steps once
+      assertEqual(tb.speed(), 1.1, 'speed after the click');
+
+      tb = openToolbar(a);
+      p = press(tb, tb.plus, 'touch');
+      tb.env.advance(600);
+      const s0 = tb.speed();
+      p.move(60, 200);
+      tb.env.advance(1000);
+      assertEqual(tb.speed(), s0, 'speed kept changing after sliding off');
+      p.release();
+      p.click();
+      assertEqual([tb.speed(), tb.writes()], [s0, 1], '[speed, writes] after release');
+    });
+    await check(`${a.name}: a tap right after a hold steps normally; holding while playing keeps working`, () => {
+      const tb = openToolbar(a);
+      const p = press(tb, tb.plus, 'pen');
+      tb.env.advance(500);
+      p.release();
+      p.click();
+      const s0 = tb.speed();
+      tb.env.advance(50);
+      const t = press(tb, tb.plus, 'pen');
+      tb.env.advance(60);
+      t.release();
+      t.click();
+      assertEqual(tb.speed(), Math.round((s0 + 0.1) * 10) / 10, 'speed after the tap');
+
+      const tb2 = openToolbar(a);
+      tb2.inst.toggle(); // play
+      const q = press(tb2, tb2.plus, 'touch');
+      tb2.env.advance(800);
+      q.release();
+      q.click();
+      assert(tb2.speed() > 1, 'speed did not change while playing');
+      assert(tb2.wrap.classList.contains('is-playing'), 'playback stopped');
+      tb2.inst.toggle();
+      assertEqual(tb2.env.log.warnings, [], 'warnings');
+    });
+
+    // ---- speed scrubbing ----
+    await check(`${a.name}: scrubbing the speed label, horizontal layout (right = faster)`, () => {
+      const tb = openToolbar(a, { layout: 'horizontal' });
+      assert(!tb.wrap.classList.contains('is-vertical'), 'expected the horizontal layout');
+      const p = press(tb, tb.label, 'touch', 60, 20);
+      p.move(66, 20); // inside the 6 px deadzone
+      assertEqual(tb.speed(), 1, 'speed inside the deadzone');
+      assert(!tb.label.classList.contains('scrubbing'), 'scrub started inside the deadzone');
+      p.move(105, 20); // +45 px
+      assertEqual(tb.speed(), 1.3, 'speed after +45 px');
+      assert(tb.label.classList.contains('scrubbing') && tb.wrap.classList.contains('scrubbing'), 'no scrubbing feedback');
+      p.move(104, 20); // +44 px
+      assertEqual(tb.speed(), 1.2, 'speed after +44 px');
+      p.move(30, 20); // -30 px
+      assertEqual(tb.speed(), 0.8, 'speed after -30 px');
+      p.move(30, 220); // vertical movement is ignored in the horizontal layout
+      assertEqual(tb.speed(), 0.8, 'speed after moving across the axis');
+      assertEqual(tb.writes(), 0, 'storage writes while scrubbing');
+      assertEqual(tb.pos(), [100, 300], 'toolbar position while scrubbing');
+      assert(!tb.wrap.classList.contains('dragging'), 'toolbar is being dragged');
+      p.release();
+      assertEqual(tb.writes(), 1, 'storage writes after release');
+      const saved = tb.env.saved();
+      assertEqual([saved.speed, saved.x, saved.y], [0.8, 100, 300], 'saved [speed, x, y]');
+      assert(!tb.label.classList.contains('scrubbing') && !tb.wrap.classList.contains('scrubbing'), 'scrubbing feedback left on');
+    });
+    await check(`${a.name}: scrubbing the speed label, vertical layout (up = faster)`, () => {
+      const tb = openToolbar(a, { layout: 'vertical' });
+      assert(tb.wrap.classList.contains('is-vertical'), 'expected the vertical layout');
+      const p = press(tb, tb.label, 'pen', 60, 20);
+      p.move(60, 14); // 6 px up: deadzone
+      assertEqual(tb.speed(), 1, 'speed inside the deadzone');
+      p.move(60, -25); // 45 px up
+      assertEqual(tb.speed(), 1.3, 'speed after 45 px up');
+      p.move(60, 50); // 30 px down
+      assertEqual(tb.speed(), 0.8, 'speed after 30 px down');
+      p.move(320, 50); // horizontal movement is ignored in the vertical layout
+      assertEqual(tb.speed(), 0.8, 'speed after moving across the axis');
+      assertEqual(tb.pos(), [100, 300], 'toolbar position while scrubbing');
+      p.release();
+      assertEqual([tb.env.saved().speed, tb.pos()], [0.8, [100, 300]], '[saved speed, position]');
+    });
+    await check(`${a.name}: scrubbing clamps to 0.1x-10.0x, rounds to 0.1 and reverses at once at a limit`, () => {
+      let tb = openToolbar(a, { speed: 9.8 });
+      let p = press(tb, tb.label, 'touch', 60, 20);
+      p.move(360, 20);
+      assertEqual(tb.speed(), 10, 'speed past the maximum');
+      p.move(345, 20);
+      assertEqual(tb.speed(), 9.9, 'speed 15 px back from the maximum');
+      p.release();
+      assertEqual(tb.env.saved().speed, 9.9, 'saved speed');
+
+      tb = openToolbar(a, { speed: 0.3 });
+      p = press(tb, tb.label, 'mouse', 60, 20);
+      p.move(-540, 20);
+      assertEqual(tb.speed(), 0.1, 'speed past the minimum');
+      p.move(-525, 20);
+      assertEqual(tb.speed(), 0.2, 'speed 15 px back from the minimum');
+      p.release();
+
+      tb = openToolbar(a);
+      p = press(tb, tb.label, 'touch', 60, 20);
+      for (let x = 60; x >= -1600; x -= 7) {
+        p.move(x, 20);
+        const v = tb.speed();
+        assert(v >= 0.1 && v <= 10 && oneDecimal(v), `bad speed ${v} at x=${x}`);
+      }
+      for (let x = -1600; x <= 1600; x += 7) {
+        p.move(x, 20);
+        const v = tb.speed();
+        assert(v >= 0.1 && v <= 10 && oneDecimal(v), `bad speed ${v} at x=${x}`);
+      }
+      assertEqual(tb.speed(), 10, 'speed after sweeping right');
+      assertEqual(tb.writes(), 0, 'storage writes while scrubbing');
+      p.release();
+      assertEqual(tb.writes(), 1, 'storage writes after release');
+    });
+    await check(`${a.name}: scrubbing saves only when the speed changed and blocks page scrolling only while active`, () => {
+      const tb = openToolbar(a);
+      let p = press(tb, tb.label, 'touch', 60, 20); // tap: no change
+      p.release();
+      assertEqual([tb.speed(), tb.writes(), tb.pos()], [1, 0, [100, 300]], '[speed, writes, position] after a tap');
+
+      p = press(tb, tb.label, 'touch', 60, 20);
+      assert(!tb.fire(tb.label, 'touchmove', {}).defaultPrevented, 'touchmove blocked before scrubbing');
+      p.move(105, 20);
+      assert(tb.fire(tb.label, 'touchmove', {}).defaultPrevented, 'touchmove not blocked while scrubbing');
+      p.move(60, 20); // back to the start: 1.0x again
+      p.release();
+      assertEqual([tb.speed(), tb.writes()], [1, 0], '[speed, writes] after scrubbing back to the start');
+
+      p = press(tb, tb.label, 'touch', 60, 20);
+      p.move(105, 20);
+      tb.fire(tb.label, 'pointercancel', { pointerId: p.id, pointerType: 'touch' });
+      assertEqual([tb.speed(), tb.writes(), tb.env.saved().speed], [1.3, 1, 1.3], '[speed, writes, saved] after pointercancel');
+      p.move(200, 20);
+      assertEqual(tb.speed(), 1.3, 'scrub continued after pointercancel');
+      assertEqual(tb.env.log.warnings, [], 'warnings');
+    });
+
+    // ---- toolbar dragging ----
+    await check(`${a.name}: dragging from the grip or the bar still moves the toolbar`, () => {
+      for (const part of ['grip', 'bar']) {
+        const tb = openToolbar(a);
+        const p = press(tb, tb[part], 'touch', 60, 20);
+        p.move(110, 0);
+        assertEqual(tb.pos(), [150, 280], `${part}: position while dragging`);
+        assert(tb.wrap.classList.contains('dragging'), `${part}: no dragging state`);
+        p.release();
+        const saved = tb.env.saved();
+        assertEqual([saved.x, saved.y, saved.speed], [150, 280, 1], `${part}: saved [x, y, speed]`);
+        assert(!tb.wrap.classList.contains('dragging'), `${part}: dragging state left on`);
+      }
+    });
+
+    // ---- destroy() mid-gesture ----
+    await check(`${a.name}: destroy() mid-hold or mid-scrub leaves no timers, listeners or errors`, () => {
+      // Mid-hold, while repeating: the changed speed is saved once
+      let tb = openToolbar(a);
+      let p = press(tb, tb.plus, 'touch');
+      tb.env.advance(600);
+      const s0 = tb.speed();
+      tb.inst.destroy();
+      assertEqual(tb.env.timers.size, 0, 'timers after destroy (repeating)');
+      assertEqual(tb.env.activeListeners(), 0, 'listeners after destroy (repeating)');
+      assert(!tb.env.host(), 'host still attached');
+      assertEqual([tb.env.saved().speed, tb.writes()], [s0, 1], '[saved speed, writes]');
+      tb.env.advance(2000);
+      p.release();
+      p.click();
+      assertEqual(tb.speed(), s0, 'speed changed after destroy');
+
+      // Mid-hold, before the repeat started
+      tb = openToolbar(a);
+      p = press(tb, tb.minus, 'pen');
+      tb.env.advance(100);
+      tb.inst.destroy();
+      assertEqual([tb.env.timers.size, tb.env.activeListeners(), tb.writes()], [0, 0, 0], '[timers, listeners, writes] (pending hold)');
+      tb.env.advance(1000);
+      assertEqual(tb.speed(), 1, 'speed changed after destroy (pending hold)');
+
+      // Mid-scrub
+      tb = openToolbar(a);
+      p = press(tb, tb.label, 'touch', 60, 20);
+      p.move(105, 20);
+      tb.inst.destroy();
+      assertEqual([tb.env.timers.size, tb.env.activeListeners()], [0, 0], '[timers, listeners] (scrub)');
+      assertEqual([tb.env.saved().speed, tb.writes()], [1.3, 1], '[saved speed, writes] (scrub)');
+      p.move(200, 20);
+      p.release();
+      assertEqual(tb.speed(), 1.3, 'speed changed after destroy (scrub)');
+      assertEqual(tb.env.log.warnings, [], 'warnings');
+    });
+  }
 
   console.log(`\n${failures ? 'FAILED' : 'OK'}: ${passes} passed, ${failures} failed`);
   process.exit(failures ? 1 : 0);
