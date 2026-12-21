@@ -1,110 +1,178 @@
 # Auto-Scroll for Safari
 
-A floating, frosted-glass auto-scroll toolbar for **Safari on iOS & iPadOS**. Built for vertical manhwa, webtoons, and long articles: 100% local JavaScript with zero tracking and no network requests from the page.
+[![Version v2.0.0](https://img.shields.io/badge/version-v2.0.0-0A84FF)](./CHANGELOG.md)
+[![iOS 16+ and iPadOS 16+](https://img.shields.io/badge/iOS%20%7C%20iPadOS-16%2B-000000?logo=apple)](#requirements)
+[![License: MIT](https://img.shields.io/badge/license-MIT-34C759)](./LICENSE)
+[![RoutineHub #27329](https://img.shields.io/badge/RoutineHub-%2327329-FF9F0A)](https://routinehub.co/shortcut/27329/)
 
-> **Current version: v2.0.0**: [What's new](#whats-new-in-v200) · [Install](#installation) · [Privacy](#privacy)
+A floating, frosted-glass auto-scroll toolbar for **Safari on iOS & iPadOS**, built for vertical manhwa, webtoons, and long articles. The toolbar is 100% local JavaScript: no tracking, no analytics, and no network requests from the page. *(The optional Shortcut's weekly update check is the only network request. It is anonymous and is explained under [Privacy](#privacy).)*
+
+> **Current version: v2.0.0** (December 21, 2026) · [What's new](#whats-new-in-v200) · [Install](#installation) · [Controls](#controls--gestures) · [Privacy](#privacy) · [Changelog](./CHANGELOG.md)
 >
-> **Install via RoutineHub:** [Download Auto-Scroll Shortcut](https://routinehub.co/shortcut/27329/)
+> **Get the Shortcut on RoutineHub:** [Auto-Scroll #27329](https://routinehub.co/shortcut/27329/)
 
 ## What's New in v2.0.0
 
-- **Hold-to-repeat speed buttons:** Press and hold **`+`** / **`-`** to keep changing the speed. It speeds up the longer you hold.
-- **Drag-to-scrub speed:** Drag directly on the speed label (e.g. **`1.0x`**) to dial in a speed. The label follows the toolbar's axis: drag right/left in the horizontal layout, up/down in the vertical layout.
-- **Reading progress indicator:** A thin circular ring around the collapsed floating button and a subtle progress bar along the edge of the expanded toolbar. Lazy-loaded images don't make it jump, and it uses zero battery while idle because it only updates when the page actually scrolls.
-- **Per-site Auto-Open (Pin):** Tap the **Pin** button to toggle auto-open for the current website. The speed label briefly shows **`Auto On`** / **`Auto Off`**. Works with the [Userscript](#option-3-safari-userscript-auto-open-per-site--new-in-v20) install.
-- **Close long-press:** Tap **✕** to close as usual, or **long-press ✕ (~650 ms)** to turn auto-open off for the site (**`Auto Off`**) and close.
-- **Silent Start:** When the toolbar auto-opens on a site you haven't adjusted yet, it appears as a dimmed, collapsed button so it stays out of your way. Once you interact with it, it remembers your last state (expanded or collapsed, position, speed, layout).
-- **SPA chapter navigation tracking:** On single-page reader sites, the toolbar follows chapter changes (it re-detects the scroll area and resets progress). Only real page changes (`pathname`) count. `#hash` and `?query` updates are ignored.
+- **Safari Userscript with per-site Auto-Open:** Install [`auto-scroll.user.js`](./auto-scroll.user.js) with the free **Userscripts** or **Stay** extension, tap **Pin** (**`Auto On`**) on a site, and the toolbar opens by itself every time you come back. **Silent Start** leaves every other site completely untouched.
+- **Press-and-hold & scrub speed control:** Hold **`-`** / **`+`** to change the speed continuously, or drag directly on the speed label (e.g. **`1.0x`**) to dial in an exact speed.
+- **Reading progress indicator:** A live progress bar on the expanded toolbar and a progress ring around the collapsed floating button.
+- **SPA chapter tracking:** On single-page reader sites, reading progress resets automatically when you move to the next chapter.
+- **Weekly update check (Apple Shortcut):** The Shortcut checks RoutineHub at most once every 7 days and offers a 1-tap **Install Update** when a new version is out.
+
+See the full list in the [Changelog](./CHANGELOG.md).
 
 ## Features
 
+**Scrolling**
+
 - **Smooth scrolling:** `requestAnimationFrame` + delta-time loop with gentle ease-in/out.
-- **Calibrated speeds:** 3 presets (**Slow `0.5x`**, **Normal `1.0x`**, **Fast `2.0x`**) plus `0.1x`–`10.0x` fine control.
-- **Adaptive & manual layouts:** Auto-adapts to screen orientation, with a **1-tap toggle button** to manually switch between horizontal and vertical layouts.
-- **Touch & Apple Pencil ready:** Full touch and **Apple Pencil / Apple Pencil Pro** support.
-- **Double-tap control:** Double-tap anywhere on the page to play or pause without triggering Safari zoom.
-- **Smart manual override:** Pauses automatically while you touch or scroll manually, then smoothly resumes.
-- **Unobtrusive UI:** Draggable frosted-glass bar that collapses into a compact floating button and auto-dims to 25% opacity after 3.5 seconds of inactivity.
-- **Per-site memory:** Saves speed, layout, position, collapsed state, and auto-open separately for each website.
-- **Smart reader detection:** Auto-detects both standard pages and custom scrollable `div` containers.
-- **Wake Lock & auto-stop:** Keeps your screen awake while scrolling and stops automatically at the bottom with a brief **"End"** notice.
-- **Clean isolation:** Isolated Shadow DOM UI prevents CSS conflicts and cleanly restores page styles on close.
+- **Smart manual override:** Pauses while you touch or scroll the page yourself, then smoothly resumes.
+- **Double-tap play/pause:** Double-tap anywhere on the page to play or pause, without triggering Safari's zoom.
+- **Auto-stop at the end:** Stops at the bottom of the page with a brief **`End`** notice.
+- **Wake Lock:** Keeps your screen awake while scrolling.
+- **Smart reader detection:** Works on standard pages and on custom scrollable `div` containers used by many reader sites.
+
+**Speed**
+
+- **3 presets:** **Slow `0.5x`**, **Normal `1.0x`**, **Fast `2.0x`**.
+- **Fine control:** `0.1x`–`10.0x` in `0.1x` steps with **`-`** / **`+`**.
+- **Press-and-hold repeat:** Hold **`-`** / **`+`** to keep changing the speed. The repeat speeds up the longer you hold.
+- **Drag-to-scrub:** Drag horizontally on the speed label (right = faster, left = slower) to change the speed. In the vertical layout, drag up (faster) or down (slower).
+
+**Toolbar**
+
+- **Reading progress:** Live progress bar along the edge of the expanded toolbar and a progress ring around the collapsed button. It only updates when the page actually scrolls, so it uses no battery while idle, and lazy-loaded images don't make it jump.
+- **Adaptive layout:** Follows your screen orientation automatically, with a **1-tap toggle** between horizontal and vertical layouts.
+- **Touch & Apple Pencil:** Full touch, **Apple Pencil**, and **Apple Pencil Pro** support.
+- **Unobtrusive:** Draggable frosted-glass bar that collapses into a compact floating button and auto-dims to **25%** opacity after **3.5 seconds** of inactivity.
+- **Clean isolation:** The UI lives in a **Shadow DOM**, so it can't clash with the page's CSS, and the page's styles are restored when you close it.
+- **Per-site memory:** Speed, layout, position, collapsed state, and auto-open are saved separately for each website.
+
+**Auto-Open (Userscript)**
+
+- **Pin (`Auto On`):** Opens the toolbar automatically on future visits to that site.
+- **Long-press ✕ (`Auto Off`):** Turns auto-open off for the site and closes the toolbar.
+- **Silent Start:** On sites you haven't pinned, the userscript doesn't touch the page at all. Auto-opened toolbars always start **paused**. On a pinned site you haven't adjusted yet, the toolbar appears as a dimmed, collapsed button.
+- **SPA tracking:** Detects `pathname` changes on single-page apps and resets reading progress between chapters. `#hash` and `?query` changes are ignored.
 
 ## Requirements
 
-- iOS 16+ or iPadOS 16+
-- Safari *(Reader View turned off)*
-- **Allow Running Scripts** enabled *(for the Shortcut method)*
-- A free userscript extension, **Userscripts** or **Stay** *(for the Userscript method only)*
+- **iOS 16+ or iPadOS 16+** with **Safari**. Turn Reader View off, since the toolbar runs on the regular page.
+- **Wake Lock** needs iOS/iPadOS **16.4 or later**. On older versions everything else works, but the screen may still auto-lock.
+- **Option 1 (Shortcut):** the Apple **Shortcuts** app with **Allow Running Scripts** turned on.
+- **Option 3 (Userscript):** a free userscript extension for Safari, **Userscripts** or **Stay**.
 
 ---
 
 ## Installation
 
-| Option | Best for | Opens |
-| --- | --- | --- |
-| [1. Apple Shortcut](#option-1-apple-shortcut-routinehub) | Share Sheet users, sites with strict CSP | On demand |
-| [2. Safari Bookmarklet](#option-2-safari-bookmarklet-1-tap) | 1-tap access from the Favorites Bar | On demand |
-| [3. Safari Userscript](#option-3-safari-userscript-auto-open-per-site--new-in-v20) | Your regular reading sites | Automatically, only on sites you pin |
+| | [Option 1: Apple Shortcut](#option-1-apple-shortcut-recommended) | [Option 2: 1-Tap Bookmarklet](#option-2-1-tap-bookmarklet) | [Option 3: Safari Userscript](#option-3-safari-userscript-auto-open-per-site) |
+| --- | --- | --- | --- |
+| **Best for** | Most users; sites with strict CSP | 1-tap access without the Share Sheet | Frequent readers of the same sites |
+| **Opens** | On demand, from the Share Sheet | On demand, from Favorites | **Automatically** on sites you pin |
+| **Updates** | Built-in weekly check (RoutineHub) | Manual: copy the new code again | Through your extension (`@updateURL`) |
+| **Setup** | Allow Running Scripts | One bookmark | Userscripts or Stay extension |
 
-All three options share the same per-site settings, so you can mix them freely.
+All three options share the same per-site settings, so you can mix them freely. For example, use the Shortcut or Bookmarklet to pin a site, and let the Userscript open it from then on.
 
-### Option 1: Apple Shortcut (RoutineHub)
+### Option 1: Apple Shortcut (Recommended)
 
-1. Open **Settings → Apps → Shortcuts → Advanced** and turn on **Allow Running Scripts** *(one-time setup)*.
-2. Install the shortcut from **[RoutineHub](https://routinehub.co/shortcut/27329/)**.
-3. Open any chapter or webpage in **Safari**, tap **Share**, and select **Auto-Scroll**.
-4. Tap **Always Allow** on the first run per website.
-5. Run it again *(or tap **✕**)* anytime to close the bar cleanly.
+Recommended for most users. Install it from **[RoutineHub #27329](https://routinehub.co/shortcut/27329/)**.
 
-*Tip: Add **Auto-Scroll** to your Share Sheet **Favorites** (`Edit Actions`) for faster access.*
+1. Open **Settings → Apps → Shortcuts → Advanced** and turn on **Allow Running Scripts** *(one-time setup; on iOS/iPadOS 16–17: **Settings → Shortcuts → Advanced**)*.
+2. Open **[routinehub.co/shortcut/27329](https://routinehub.co/shortcut/27329/)**, tap **Get Shortcut**, and add it to the Shortcuts app.
+3. Open any chapter or webpage in **Safari**, tap **Share**, and choose **Auto-Scroll**.
+4. Tap **Always Allow** the first time you run it on each website.
+5. Run it again *(or tap **✕**)* to close the toolbar cleanly.
 
-### Option 2: Safari Bookmarklet (1-Tap)
+*Tip: Add **Auto-Scroll** to your Share Sheet **Favorites** (**Edit Actions**) for faster access.*
 
-1. Open **Settings → Apps → Safari** and turn on **Show Favorites Bar**.
-2. Bookmark any webpage into **Favorites** and name it **Auto-Scroll**.
-3. Open [`bookmarklet.js`](./bookmarklet.js) in this repository and click **Copy raw file** (top-right).
-4. Long-press your **Auto-Scroll** bookmark *(or open Bookmarks → Favorites → Edit)*, clear the **URL** field, and paste the code.
-5. Tap **Auto-Scroll** in your Favorites Bar on any page to open or close the toolbar in 1 tap.
+**Built-in weekly update check.** After the toolbar launches, the Shortcut checks whether 7 days have passed since its last check. It keeps the date of that check in `iCloud Drive/Shortcuts/AutoScroll-LastCheck.txt`. If 7+ days have passed, or the file doesn't exist yet, it saves today's date and sends one anonymous request to RoutineHub's public API. If a version other than `2.0.0` is available, you'll see the release notes and a 1-tap **Install Update** button. Nothing about you, your device, or the pages you read is sent. The Shortcuts app may ask you once to allow the connection to `routinehub.co`. Details are in [`PRIVACY.md`](./PRIVACY.md).
 
-*Note: A few sites with strict CSP rules may block bookmarklets. Use the Share Sheet shortcut on those sites.*
+### Option 2: 1-Tap Bookmarklet
 
-### Option 3: Safari Userscript (Auto-Open per Site — New in v2.0)
+1. In Safari, open any webpage, tap **Share → Add to Favorites**, and name it **Auto-Scroll**.
+2. Open [`bookmarklet.js`](./bookmarklet.js) in this repository and copy its contents with **Copy raw file** (top-right of the file view). It's a single line starting with `javascript:`.
+3. Open **Bookmarks → Favorites → Edit**, tap **Auto-Scroll**, replace the address with the copied code, and tap **Done**.
+4. On any page, tap **Auto-Scroll** in your Favorites to open the toolbar. Tap it again to close.
+   - **iPad:** turn on **Settings → Apps → Safari → Show Favorites Bar** for true 1-tap access.
+   - **iPhone:** tap the address bar and your Favorites appear right below it.
 
-Let the toolbar open by itself on your favorite reading sites, and stay completely invisible everywhere else.
+*Note: A few websites use a strict Content Security Policy (CSP) that blocks bookmarklets. On those sites, use the [Apple Shortcut](#option-1-apple-shortcut-recommended).*
+
+### Option 3: Safari Userscript (Auto-Open per Site)
+
+Best for frequent readers. The toolbar opens by itself on the reading sites you choose, and stays completely invisible everywhere else.
 
 **Setup (one time):**
 
 1. Install a free userscript extension from the App Store: **Userscripts** or **Stay**. Open the app once and finish its setup.
-2. Open **Settings → Apps → Safari → Extensions**, turn the extension on, and allow it on **All Websites**.
+2. Open **Settings → Apps → Safari → Extensions** *(iOS/iPadOS 16–17: **Settings → Safari → Extensions**)*, turn the extension on, and allow it on **All Websites**. The script must be able to check whether each site is pinned.
 3. In Safari, open the raw script URL:
    `https://raw.githubusercontent.com/nexxus61/safari-auto-scroll/main/auto-scroll.user.js`
-4. Tap the extensions icon in Safari's address bar, choose **Userscripts** / **Stay**, and confirm **Install**.
+4. Tap the extensions icon in Safari's address bar, choose **Userscripts** or **Stay**, and confirm **Install**.
 
-**How it works (Scenario A: Whitelist):**
+**Turn auto-open on or off for a site:**
 
-- By default, the userscript is **100% invisible on every site**. It only checks the saved settings for the current website and exits without touching the page.
-- To enable a site, open the toolbar there once *(via the Bookmarklet or the Shortcut)* and tap the **Pin** button. The label shows **`Auto On`**.
-- From then on, the toolbar opens automatically whenever you visit that site or switch chapters. If you haven't adjusted it on that site yet, it opens dimmed and collapsed *(Silent Start)*. After that, it remembers your last state.
-- To stop it on a site, tap **Pin** again (**`Auto Off`**), or **long-press ✕** to turn auto-open off and close in one step.
+1. Open the toolbar on that site once with the **Shortcut** or the **Bookmarklet**. The userscript stays silent on sites that aren't pinned.
+2. Tap the **Pin** button. The speed label briefly shows **`Auto On`**.
+3. From now on, the toolbar opens automatically every time you visit that site or move to another chapter.
+4. To turn it off, tap **Pin** again (**`Auto Off`**), or **long-press ✕** (about 0.65 s) to turn auto-open off and close in one step. A normal tap on **✕** only closes the toolbar on the current page.
 
-**Automatic updates:** The script's `@updateURL` / `@downloadURL` headers point to the raw file above, so your extension can update it automatically when a new version is released.
+**Silent Start:**
+
+- **Sites you haven't pinned:** The userscript reads the saved setting for the site and exits right away, without adding any UI, listeners, or changes to the page.
+- **Pinned sites:** The toolbar always starts **paused**, so it never scrolls on its own until you press play. If you haven't adjusted anything on that site yet, it appears as a dimmed, collapsed button. After that, it reopens exactly as you left it (expanded or collapsed, position, speed, layout).
+
+**SPA tracking:** Many reader sites switch chapters without reloading the page. The toolbar detects real page changes (`pathname`) and then pauses, finds the new scroll area, and resets reading progress. `#hash` and `?query` changes are ignored.
+
+**Updates:** The script's `@updateURL` and `@downloadURL` headers point to the raw file above on the `main` branch. Your extension uses them to check for and install new versions, automatically or on request depending on its settings.
+
+---
+
+## Controls & Gestures
+
+| Control | What it does |
+| --- | --- |
+| **▶ / ❚❚** | Play or pause scrolling. |
+| **Double-tap the page** | Play or pause from anywhere, without zooming. |
+| **Touch or scroll the page** | Pauses while you scroll manually, then resumes. |
+| **Slow · Normal · Fast** | Speed presets: `0.5x`, `1.0x`, `2.0x`. |
+| **`-` / `+` (tap)** | Change the speed by `0.1x` (range `0.1x`–`10.0x`). |
+| **`-` / `+` (press and hold)** | Repeat continuously; the repeat speeds up the longer you hold. |
+| **Drag the speed label** | Scrub the speed: right = faster, left = slower (vertical layout: up = faster, down = slower). |
+| **Pin** | Toggle auto-open for this site (`Auto On` / `Auto Off`; used by the Userscript). |
+| **Layout toggle** | Switch between horizontal and vertical layouts; the icon shows the layout it switches to. |
+| **Collapse** | Shrink the toolbar into a floating button with a progress ring; tap the button to expand. |
+| **Drag the toolbar's handle / the floating button** | Move the toolbar anywhere on screen. |
+| **✕ (tap)** | Close the toolbar on this page. |
+| **✕ (long-press, ~0.65 s)** | Turn auto-open off for this site (`Auto Off`) and close. |
+
+The toolbar dims to 25% after 3.5 seconds of inactivity. Touch it to bring it back.
 
 ---
 
 ## Privacy
 
-- **No network requests from the page:** The in-page JavaScript ([`auto-scroll.js`](./auto-scroll.js), [`bookmarklet.js`](./bookmarklet.js), and [`auto-scroll.user.js`](./auto-scroll.user.js)) makes **zero external network requests**.
-- **No tracking:** No analytics, telemetry, ads, or cookies.
-- **Local storage only:** All settings (speed, layout, position, collapsed state, auto-open) are stored locally in your browser's `localStorage`, separately for each website, and never leave your device.
-- **Updates, transparently:** The optional Apple Shortcut may periodically check RoutineHub for new versions, and userscript managers (Userscripts / Stay) check GitHub Raw for script updates. These checks are made by those apps, not by the toolbar running on your pages.
+- **No network requests from the page:** The in-page JavaScript ([`auto-scroll.js`](./auto-scroll.js), [`bookmarklet.js`](./bookmarklet.js), and [`auto-scroll.user.js`](./auto-scroll.user.js)) makes **zero** network requests. There are no analytics, telemetry, ads, or cookies.
+- **Local settings only:** Preferences (speed, layout, position, collapsed state, auto-open) are stored in the browser's `localStorage`, separately for each website, and never leave your device.
+- **Apple Shortcut update check:** At most once every 7 days, the Shortcut sends one anonymous `GET` request to RoutineHub's public API to check for a new version. It sends no personal data, browsing history, page URLs, or device identifiers.
+- **Userscript updates:** If auto-update is turned on in Userscripts or Stay, the extension may fetch the script from GitHub (`raw.githubusercontent.com`).
+
+Read the full, precise policy, including how to delete all stored data, in **[`PRIVACY.md`](./PRIVACY.md)**.
+
+## Troubleshooting
+
+- **Nothing happens:** Turn off Reader View and make sure JavaScript is on (**Settings → Apps → Safari → Advanced → JavaScript**). For the Shortcut, check that **Allow Running Scripts** is on.
+- **Bookmarklet does nothing on one site:** The site probably blocks bookmarklets with a strict CSP. Use the [Apple Shortcut](#option-1-apple-shortcut-recommended) there.
+- **Userscript doesn't open the toolbar:** Auto-open only works on sites you pinned. Open the toolbar there once with the Shortcut or Bookmarklet, tap **Pin** (`Auto On`), then reload. Also check that the extension is allowed on **All Websites**.
 
 ## Files
 
-- [`auto-scroll.js`](./auto-scroll.js): Full, readable source code used inside the Apple Shortcut. This is the only hand-edited file.
-- [`bookmarklet.js`](./bookmarklet.js): Minified single-line bookmarklet ready for Safari's Favorites Bar *(generated)*.
+- [`auto-scroll.js`](./auto-scroll.js): Full, readable source code, also used inside the Apple Shortcut. This is the only hand-edited source file.
+- [`bookmarklet.js`](./bookmarklet.js): Minified single-line bookmarklet for Safari Favorites *(generated)*.
 - [`auto-scroll.user.js`](./auto-scroll.user.js): Userscript for **Userscripts** / **Stay** with per-site auto-open *(generated)*.
-- [`scripts/`](./scripts): Build and verification scripts.
+- [`scripts/`](./scripts): Build ([`build.mjs`](./scripts/build.mjs)) and verification ([`verify.mjs`](./scripts/verify.mjs)) scripts.
 
 ## Development
 
@@ -113,9 +181,16 @@ Requires Node.js 18+.
 ```sh
 npm install
 npm run build    # regenerates bookmarklet.js and auto-scroll.user.js from auto-scroll.js
-npm run verify   # syntax, bookmarklet URL safety, userscript headers, and runtime checks
+npm run verify   # syntax, bookmarklet URL safety, userscript headers, runtime and release checks
 ```
 
-## License
+Edit `auto-scroll.js` only, then run `npm run build` and commit the regenerated files together with it. `npm run verify` fails if they are out of date.
 
-Released under the [MIT License](./LICENSE).
+## Legal
+
+- [Privacy Policy](./PRIVACY.md)
+- [Terms of Use](./TERMS.md)
+- [Changelog](./CHANGELOG.md)
+- [MIT License](./LICENSE)
+
+Auto-Scroll for Safari is an independent open-source project and is not affiliated with or endorsed by Apple, RoutineHub, GitHub, Userscripts, or Stay.
