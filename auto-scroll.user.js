@@ -9,6 +9,8 @@
 // @grant        none
 // @noframes
 // @homepageURL  https://github.com/nexxus61/safari-auto-scroll
+// @updateURL    https://raw.githubusercontent.com/nexxus61/safari-auto-scroll/main/auto-scroll.user.js
+// @downloadURL  https://raw.githubusercontent.com/nexxus61/safari-auto-scroll/main/auto-scroll.user.js
 // @license      MIT
 // ==/UserScript==
 
