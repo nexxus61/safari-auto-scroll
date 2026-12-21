@@ -47,7 +47,8 @@
 
   // ---- Launch mode (build hook) ----
   // 'manual': started by the Apple Shortcut or the bookmarklet. Toggles the toolbar open/closed (v1.1 behavior).
-  // 'auto'  : started by the userscript (auto-open). Never closes an open toolbar and never calls completion().
+  // 'auto'  : started by the userscript (auto-open). Never closes an open toolbar and never calls completion(),
+  //           always starts paused, and opens as a dimmed collapsed button (Silent Start) until the site is customized.
   // scripts/build.mjs rewrites this exact line for auto-scroll.user.js, so keep it on a single line.
   const LAUNCH_MODE = 'auto';
 
@@ -85,7 +86,7 @@
 
   function createAutoScroll(options) {
     // ================= SETTINGS =================
-    const AUTO_START = false;              // Set to true to start scrolling as soon as the script runs
+    const AUTO_START = false;              // Set to true to start scrolling as soon as the script runs (manual launch only)
     const SLOWDOWN_FACTOR = 1.75;          // All profiles (and manual speeds) are divided by this factor
     const BASE_PX_PER_SEC = 360 / SLOWDOWN_FACTOR; // 1.0x ≈ 205.7 px/s (previously 360 px/s)
     const MIN_SPEED = 0.1;
@@ -126,10 +127,13 @@
     const PROG_EASE_MS = 200;              // Lazy-load growth: time constant for easing the progress back
     const PROG_MAX_DT = 50;                // ...and the most time one progress update may ease over
     const RING_LEN = 2 * Math.PI * 23;     // Circumference of the collapsed button's progress ring (r = 23)
+    const STATUS_MS = 1500;                // How long "Auto On" / "Auto Off" replaces the speed label
+    const LONG_PRESS_MS = 650;             // Hold the close button this long to turn auto-open off
+    const CLOSE_CONFIRM_MS = 650;          // ...then "Auto Off" shows this long before the toolbar closes
+    const RESYNC_MS = 250;                 // Re-detect the scroll target this long after an SPA navigation / view swap
     const PASSIVE = { passive: true };
 
     // How this instance was started: 'manual' (Shortcut / bookmarklet) or 'auto' (userscript auto-open).
-    // Both modes currently start identically; this is the hook for auto-open specific start behavior.
     const LAUNCH = options && options.launchMode === 'auto' ? 'auto' : 'manual';
 
     const now = () => performance.now();
@@ -206,6 +210,13 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 .seg button.active { background: rgba(255, 255, 255, .95); color: #111; box-shadow: 0 1px 4px rgba(0, 0, 0, .3); }
 .step { padding: 0; }
 .layout { padding: 0; }
+/* ---- Auto-open pin: tilted when off; upright, filled and tinted when on ---- */
+.pin { padding: 0; }
+.pin svg { transform: rotate(45deg); transition: transform .18s ease; }
+.pin.on { background: rgba(10, 132, 255, .38); box-shadow: inset 0 0 0 1px rgba(10, 132, 255, .9); }
+.pin.on:active { background: rgba(10, 132, 255, .55); }
+.pin.on svg { transform: none; }
+.pin.on path { fill: currentColor; }
 .speed {
   flex: none; min-width: 56px; text-align: center;
   align-self: stretch;
@@ -214,6 +225,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
   font-size: 15px; font-weight: 600;
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum" 1;
+  white-space: nowrap;
   cursor: ew-resize;
   touch-action: none;
   transition: background-color .18s ease;
@@ -258,6 +270,8 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 .wrap.is-vertical .seg { flex-direction: column; align-self: stretch; }
 .wrap.is-vertical .seg button { width: 100%; padding: 0 7px; font-size: 12px; }
 .wrap.is-vertical .speed { min-width: 0; padding: 5px 0; font-size: 14px; cursor: ns-resize; }
+/* "Auto On" / "Auto Off": smaller text in the same box (line-height pinned), so the toolbar never resizes */
+.wrap .speed.msg { font-size: 12px; line-height: 14px; }
 
 /* ---- Reading progress: out of flow and pointer-events: none, so it never changes the toolbar's
    size or catches a tap, hold, drag or scrub. --p (0..1) is set on .prog by the script. ---- */
@@ -309,6 +323,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       ],
       collapse: [['path', Object.assign({ d: 'M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5' }, STROKE)]],
       close: [['path', Object.assign({ d: 'M6.5 6.5l11 11M17.5 6.5l-11 11' }, STROKE)]],
+      pin: [['path', Object.assign({ d: 'M8 3.5h8M9.5 3.5V9l-3 4.5h11l-3-4.5V3.5M12 13.5V21' }, STROKE)]],
       grip: [
         ['circle', { cx: '9', cy: '6', r: '1.6', fill: 'currentColor' }],
         ['circle', { cx: '15', cy: '6', r: '1.6', fill: 'currentColor' }],
@@ -327,11 +342,15 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     const actions = new Map();
     const stepDirs = new Map(); // + / - button -> +1 / -1 (hold-to-repeat)
 
-    let host = null, root = null, wrap = null, btnPlay = null, btnLayout = null, fab = null, speedLabel = null;
-    let progEl = null, ringArc = null;
+    let host = null, root = null, wrap = null, btnPlay = null, btnLayout = null, btnPin = null, btnClose = null, fab = null, speedLabel = null;
+    let progEl = null, ringArc = null, bar = null;
     const profileButtons = [];
 
     const state = loadSettings();
+    // Silent Start: an auto launch on a site the user has not customized opens as a dimmed collapsed
+    // button. Only the in-memory state changes; nothing is saved until the user interacts.
+    const silent = LAUNCH === 'auto' && !state.hasCustomized;
+    if (silent) state.collapsed = true;
     let playing = false;
     let target = null;
     let retargeted = false;
@@ -344,8 +363,11 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     let penPress = null, penFiredBtn = null, penFiredAt = 0;
     let hold = null, holdBlock = null; // Hold-to-repeat on + / -, and the release click it swallows
     let scrub = null;                  // Speed scrubbing on the speed label
-    let idleTimer = 0, resizeTimer = 0, orientTimer = 0, labelTimer = 0;
-    let labelOverride = null;
+    let idleTimer = 0, resizeTimer = 0, orientTimer = 0, labelTimer = 0, navTimer = 0, closeConfirm = 0;
+    let labelOverride = null, labelMsg = false; // labelMsg: the override is a status message ("Auto On" / "Auto Off")
+    let closeHold = null;              // Long press on the close button
+    let lastPath = curPath();          // SPA navigation: only a pathname change counts (not #hash / ?query)
+    const histHooks = [];              // Our history.pushState / replaceState wrappers
     let wakeLock = null, wakePending = false;
     // Reading progress: progShown = displayed ratio, progKey = last value written to the DOM (x1000),
     // progEasing = easing back after lazy-loaded content made the page taller, progSnap = next update shows the raw ratio
@@ -363,13 +385,13 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       buildUI();
       bindEvents();
       prepareDocumentStyles();
+      updateUI();          // Fills the speed label before updateOrientation() measures the bar
       updateOrientation();
-      updateUI();
       clampAndApply();
       setTarget(detectTarget(false));
       updateProgress();
-      wake();
-      if (AUTO_START) play();
+      if (!silent) wake(); // Silent Start stays dimmed (no idle timer) until the user interacts
+      if (AUTO_START && LAUNCH === 'manual') play(); // An auto launch always starts paused
     } catch (err) {
       destroy();
       throw err;
@@ -487,19 +509,22 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 
     function saveSettings(options) {
       // Every save path (speed, layout, position, collapse) is a user change, so it marks the site as customized.
-      // Pass { customized: false } for a save that must not do that.
+      // Pass { customized: false } for a save that must not do that (the auto-open pin).
       if (!(options && options.customized === false)) state.hasCustomized = true;
+      // A site that is not customized stores the defaults plus autoOpen, so the Silent Start state
+      // (collapsed) and the computed default position never end up in storage
+      const s = state.hasCustomized ? state : Object.assign(defaultSettings(), { autoOpen: state.autoOpen });
       try {
         window.localStorage.setItem(STORAGE_KEY, JSON.stringify({
           v: SCHEMA_VERSION,
-          speed: state.speed,
-          profile: state.profile,
-          x: state.x,
-          y: state.y,
-          collapsed: state.collapsed,
-          layout: state.layout,
-          autoOpen: state.autoOpen,
-          hasCustomized: state.hasCustomized
+          speed: s.speed,
+          profile: s.profile,
+          x: s.x,
+          y: s.y,
+          collapsed: s.collapsed,
+          layout: s.layout,
+          autoOpen: s.autoOpen,
+          hasCustomized: s.hasCustomized
         }));
       } catch (_) {}
     }
@@ -612,8 +637,8 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       root = host.attachShadow({ mode: 'closed' });
       applyStyles(root);
 
-      wrap = el('div', 'wrap', { role: 'toolbar', 'aria-label': 'Auto-scroll' });
-      const bar = el('div', 'bar');
+      wrap = el('div', silent ? 'wrap dim' : 'wrap', { role: 'toolbar', 'aria-label': 'Auto-scroll' });
+      bar = el('div', 'bar');
 
       const grip = el('div', 'grip', { 'aria-hidden': 'true' });
       grip.appendChild(icon(SHAPE.grip, 18, 'grip-icon'));
@@ -644,6 +669,10 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       bindAction(btnPlus, () => setSpeed(state.speed + SPEED_STEP));
       stepDirs.set(btnPlus, 1);
 
+      btnPin = el('button', 'pin', { type: 'button', 'aria-label': 'Auto-open on this site', title: 'Auto-open on this site', 'aria-pressed': 'false' });
+      btnPin.appendChild(icon(SHAPE.pin, 18));
+      bindAction(btnPin, () => setAutoOpen(!state.autoOpen));
+
       btnLayout = el('button', 'layout', { type: 'button', 'aria-label': 'Switch to vertical layout' });
       btnLayout.appendChild(icon(SHAPE.layoutV, 18, 'i-layout-v'));
       btnLayout.appendChild(icon(SHAPE.layoutH, 18, 'i-layout-h'));
@@ -653,7 +682,8 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       btnCollapse.appendChild(icon(SHAPE.collapse, 18));
       bindAction(btnCollapse, () => setCollapsed(true));
 
-      const btnClose = el('button', 'close', { type: 'button', 'aria-label': 'Close' });
+      // Tap: close on this page only (v1.1). Long press: turn auto-open off, then close (onCloseLongPress).
+      btnClose = el('button', 'close', { type: 'button', 'aria-label': 'Close', title: 'Close (hold to turn off auto-open)' });
       btnClose.appendChild(icon(SHAPE.close, 18));
       bindAction(btnClose, () => destroy());
 
@@ -673,7 +703,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       progEl = el('div', 'prog', { 'aria-hidden': 'true' });
       progEl.append(el('div', 'pf ph'), el('div', 'pf pv'));
 
-      bar.append(grip, btnPlay, sep(), seg, sep(), btnMinus, speedLabel, btnPlus, sep(), btnLayout, btnCollapse, btnClose);
+      bar.append(grip, btnPlay, sep(), seg, sep(), btnMinus, speedLabel, btnPlus, sep(), btnPin, btnLayout, btnCollapse, btnClose);
       wrap.append(bar, progEl, fab);
       root.appendChild(wrap);
 
@@ -698,7 +728,10 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
         btn.classList.toggle('active', active);
         btn.setAttribute('aria-pressed', active ? 'true' : 'false');
       });
+      btnPin.classList.toggle('on', state.autoOpen);
+      btnPin.setAttribute('aria-pressed', state.autoOpen ? 'true' : 'false');
       speedLabel.textContent = labelOverride || (state.speed.toFixed(1) + 'x');
+      speedLabel.classList.toggle('msg', labelMsg);
       updateLayoutButton();
     }
 
@@ -712,20 +745,62 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       }, IDLE_MS);
     }
 
-    function showEndNotice() {
-      labelOverride = 'End';
-      updateUI();
+    // Shows `text` in place of the speed for `ms`, then the speed again. A newer label replaces an older one.
+    function showLabel(text, ms, msg) {
       labelTimer = cancel(labelTimer);
-      labelTimer = later(() => {
-        labelTimer = 0;
-        labelOverride = null;
-        updateUI();
-      }, 1800);
+      labelOverride = text;
+      labelMsg = !!msg;
+      labelTimer = later(clearLabel, ms);
+      updateUI();
+    }
+
+    function clearLabel() {
+      labelTimer = cancel(labelTimer);
+      labelOverride = null;
+      labelMsg = false;
+      updateUI();
+    }
+
+    function showEndNotice() {
+      showLabel('End', 1800);
+    }
+
+    // ================= AUTO-OPEN (pin + close long press) =================
+    // Never marks the site as customized: pinning a new site keeps hasCustomized false, which the
+    // userscript accepts (autoOpen === true && typeof hasCustomized === 'boolean') and opens in Silent Start.
+    function setAutoOpen(on) {
+      state.autoOpen = !!on;
+      saveSettings({ customized: false });
+      showLabel(state.autoOpen ? 'Auto On' : 'Auto Off', STATUS_MS, true);
+    }
+
+    function startCloseHold(e) {
+      if (closeHold) return;
+      closeHold = { id: e.pointerId, x: e.clientX, y: e.clientY, timer: later(onCloseLongPress, LONG_PRESS_MS) };
+    }
+
+    function stopCloseHold() {
+      if (closeHold) cancel(closeHold.timer);
+      closeHold = null;
+    }
+
+    function onCloseLongPress() {
+      const c = closeHold;
+      if (!c) return;
+      closeHold = null;
+      // The release click / Apple Pencil release of this press must not close at once (see guard / onControlEnd)
+      holdBlock = { btn: btnClose, id: c.id, pending: true, until: Infinity };
+      pause();
+      setAutoOpen(false);
+      wake();
+      // A tap on the close button during this window closes at once (its click runs destroy())
+      closeConfirm = later(destroy, CLOSE_CONFIRM_MS);
     }
 
     function setCollapsed(c) {
       state.collapsed = !!c;
       updateUI();
+      updateOrientation(); // The expanded bar may not fit vertically any more
       clampAndApply();
       saveSettings();
       scheduleProgress();
@@ -749,11 +824,17 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     function updateOrientation() {
       if (!wrap) return false;
       // A manual choice (saved per site) wins; otherwise follow the screen orientation
-      const vertical = state.layout ? state.layout === 'vertical' : autoVertical();
-      const changed = wrap.classList.contains('is-vertical') !== vertical;
+      let vertical = state.layout ? state.layout === 'vertical' : autoVertical();
+      const was = wrap.classList.contains('is-vertical');
       wrap.classList.toggle('is-vertical', vertical);
+      // A vertical bar taller than the screen (small phone, phone in landscape) would hide its last buttons:
+      // show the horizontal bar, which wraps to fit, until there is room again. The saved choice is kept.
+      if (vertical && !state.collapsed && bar.scrollHeight > viewportSize().h - 2 * EDGE) {
+        vertical = false;
+        wrap.classList.remove('is-vertical');
+      }
       updateLayoutButton();
-      return changed;
+      return was !== vertical;
     }
 
     function toggleLayout() {
@@ -839,6 +920,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     // ================= DRAGGING + PENCIL =================
     function onPointerDown(e) {
       wake();
+      syncPage();
       if (e.pointerType === 'mouse' && e.button !== 0) return;
       const t = e.target;
       const btn = t && t.closest ? t.closest('button') : null;
@@ -853,6 +935,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       }
 
       if (btn && stepDirs.has(btn)) startHold(e, btn, stepDirs.get(btn));
+      if (btn && btn === btnClose) startCloseHold(e);
       if (btn && btn !== fab) return; // No dragging from buttons (except the collapsed icon)
       if (isSpeedLabel(t)) {
         startScrub(e); // The speed label scrubs the speed: it never moves the toolbar
@@ -869,6 +952,11 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       }
 
       if (hold && e.pointerId === hold.id) onHoldMove(e);
+      // Moving off before the long press fires drops it; the release then behaves like v1.1
+      if (closeHold && e.pointerId === closeHold.id &&
+          Math.hypot(e.clientX - closeHold.x, e.clientY - closeHold.y) > TAP_MOVE_TOLERANCE) {
+        stopCloseHold();
+      }
       if (scrub && e.pointerId === scrub.id) {
         onScrubMove(e);
         return;
@@ -921,11 +1009,12 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       if (penPress && e.pointerId === penPress.id) penPress = null;
     }
 
-    // Ends a hold or a scrub on pointerup / pointercancel / lostpointercapture. It is bound on window
-    // (capture) as well as on the toolbar, so a release outside the toolbar also stops it at once.
+    // Ends a hold, a close long press or a scrub on pointerup / pointercancel / lostpointercapture. It is
+    // bound on window (capture) as well as on the toolbar, so a release outside the toolbar also stops it at once.
     function onControlEnd(e) {
       const released = e.type !== 'lostpointercapture';
       if (hold && e.pointerId === hold.id) stopHold(true, released);
+      if (closeHold && e.pointerId === closeHold.id) stopCloseHold();
       // A hold that ended while the pointer was still down: its release click is due from now on
       if (released && holdBlock && holdBlock.id === e.pointerId && holdBlock.pending) {
         holdBlock.pending = false;
@@ -1030,6 +1119,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
         s.active = true;
         wrap.classList.add('scrubbing');
         speedLabel.classList.add('scrubbing');
+        if (labelMsg) clearLabel(); // Scrubbing shows the live speed at once
         wake();
       }
       if (e.cancelable) e.preventDefault();
@@ -1178,7 +1268,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       if (destroyed || rafId || progRaf) return;
       progRaf = requestAnimationFrame(() => {
         progRaf = 0;
-        updateProgress();
+        if (!checkPath()) updateProgress(); // A navigation schedules its own fresh measurement
       });
     }
 
@@ -1196,7 +1286,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 
     function updateProgress() {
       if (destroyed || !wrap) return;
-      if (!targetIsValid()) setTarget(detectTarget(false));
+      checkTarget();
       const t = now();
       const top = getTop();
       const view = getViewHeight();
@@ -1236,6 +1326,98 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       ringArc.style.setProperty('stroke-dashoffset', (RING_LEN * (1 - key / 1000)).toFixed(2) + 'px');
     }
 
+    // ================= SPA NAVIGATION =================
+    // Single-page apps (readers, feeds) switch chapters with history.pushState / replaceState / popstate.
+    // Only a pathname change counts: #hash and ?query updates (e.g. #panel-14, ?page=5 while reading)
+    // never interrupt. The wrappers catch it at once; in a userscript's isolated world they cannot see the
+    // page's own calls, so the pathname is also compared (a string compare) on frames, scrolls and touches.
+    function curPath() {
+      try { return String(window.location.pathname); } catch (_) { return ''; }
+    }
+
+    function checkPath() {
+      if (destroyed) return false;
+      const p = curPath();
+      if (p === lastPath) return false;
+      lastPath = p;
+      handleSpaNavigation();
+      return true;
+    }
+
+    // A custom scroll container that left the DOM (the page swapped its view / chapter): drop its scroll
+    // listener (setTarget), re-detect the target, and measure once more after the page has settled.
+    function checkTarget() {
+      if (targetIsValid()) return;
+      setTarget(detectTarget(false));
+      if (playing) prepareTarget(target);
+      scheduleResync();
+    }
+
+    function syncPage() {
+      checkPath();
+      checkTarget();
+    }
+
+    // One delayed re-detect + snap measurement, for pages that call pushState before swapping their DOM
+    function scheduleResync() {
+      navTimer = cancel(navTimer);
+      navTimer = later(() => {
+        navTimer = 0;
+        if (!playing) setTarget(detectTarget(false)); // While playing, frame() keeps the target
+        refreshProgress();
+      }, RESYNC_MS);
+    }
+
+    // Silent reset: pause and start the new page clean. Speed, layout, position, collapsed state and
+    // autoOpen stay as they are, and the toolbar is neither moved nor closed.
+    function handleSpaNavigation() {
+      pause(); // Also releases the wake lock
+      if (labelOverride) clearLabel(); // "End" belonged to the previous page
+      bottomSince = 0;
+      stuckSince = 0;
+      retargeted = false;
+      wasBlocked = false;
+      cooldownUntil = 0;
+      accumulator = 0;
+      setTarget(detectTarget(false)); // Moves the container scroll listener if the scroller changed
+      refreshProgress();              // No easing tail from the previous page: the next update shows the raw ratio
+      scheduleResync();
+    }
+
+    function hookHistory() {
+      const h = window.history;
+      if (!h) return;
+      ['pushState', 'replaceState'].forEach((name) => {
+        const orig = h[name];
+        if (typeof orig !== 'function') return;
+        const own = Object.prototype.hasOwnProperty.call(h, name);
+        // After destroy() this is a plain passthrough (another script may have wrapped it after us)
+        const wrapped = function (...args) {
+          const r = orig.apply(this, args);
+          if (!destroyed) {
+            try { checkPath(); } catch (_) {}
+          }
+          return r;
+        };
+        try {
+          h[name] = wrapped;
+          histHooks.push({ h, name, orig, own, wrapped });
+        } catch (_) {}
+      });
+    }
+
+    // Puts the original methods back, unless another script wrapped ours since (then ours stays a passthrough)
+    function unhookHistory() {
+      histHooks.forEach((k) => {
+        try {
+          if (k.h[k.name] !== k.wrapped) return;
+          if (k.own) k.h[k.name] = k.orig;
+          else delete k.h[k.name];
+        } catch (_) {}
+      });
+      histHooks.length = 0;
+    }
+
     // ================= SPEED / EASING =================
     function targetVelocity() {
       return state.speed * BASE_PX_PER_SEC;
@@ -1262,12 +1444,14 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       state.speed = next;
       state.profile = profileKeyFor(next);
       if (persist !== false) saveSettings();
-      updateUI();
+      if (labelMsg) clearLabel(); // A speed change cancels "Auto On" / "Auto Off" and shows the live speed
+      else updateUI();
     }
 
     // ================= PLAYBACK =================
     function play() {
       if (destroyed || playing) return;
+      checkPath(); // Catch up on a navigation the history hooks could not see before measuring
       cancelProgress(); // frame() takes over the progress updates
       setTarget(detectTarget(false));
       prepareTarget(target);
@@ -1278,10 +1462,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       stuckSince = 0;
       wasBlocked = false;
       retargeted = false;
-      if (labelOverride) {
-        labelOverride = null;
-        labelTimer = cancel(labelTimer);
-      }
+      if (labelOverride) clearLabel();
       startTween(0, targetVelocity(), START_EASE_MS, now());
       acquireWakeLock();
       updateUI();
@@ -1315,16 +1496,14 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     function frame(ts) {
       rafId = 0;
       if (destroyed || !playing) return;
+      if (checkPath()) return; // SPA navigation: paused
 
       let dt = lastTs ? (ts - lastTs) / 1000 : 0;
       if (dt < 0) dt = 0;
       if (dt > MAX_DT) dt = MAX_DT;
       lastTs = ts;
 
-      if (!targetIsValid()) {
-        setTarget(detectTarget(false));
-        prepareTarget(target);
-      }
+      checkTarget();
 
       const blocked = touching || ts < cooldownUntil;
       if (blocked) {
@@ -1433,6 +1612,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     function onVisibility() {
       if (document.hidden) {
         stopHold(true);
+        stopCloseHold();
         stopScrub(true);
         releaseWakeLock();
         touching = false;
@@ -1471,6 +1651,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 
     function onTouchStart(e) {
       if (isFromHost(e)) return;
+      syncPage();
       touching = true;
       if (e.touches.length !== 1) {
         if (tap) tap.multi = true;
@@ -1542,6 +1723,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     }
 
     function onWheel() {
+      syncPage();
       cooldownUntil = now() + TOUCH_COOLDOWN_MS;
     }
 
@@ -1561,6 +1743,10 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       on(wrap, 'pointercancel', onPointerEnd);
       on(wrap, 'pointercancel', onPenCancel);
       on(wrap, 'lostpointercapture', onControlEnd);
+      // A mouse is not captured on the close button: leaving it drops the long press (touch / pen are captured)
+      on(wrap, 'pointerout', (e) => {
+        if (closeHold && e.pointerId === closeHold.id && e.target === btnClose) stopCloseHold();
+      });
       on(window, 'pointerup', onControlEnd, { capture: true, passive: true });
       on(window, 'pointercancel', onControlEnd, { capture: true, passive: true });
       // touchmove is only blocked during an actual drag or scrub, so the pencil's micro-movements
@@ -1590,6 +1776,9 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       on(window, 'resize', onResize);
       on(window, 'orientationchange', onOrientation);
       if (window.visualViewport) on(window.visualViewport, 'resize', onResize);
+
+      on(window, 'popstate', checkPath); // No hashchange listener: a #hash change is never a navigation
+      hookHistory();
     }
 
     // ================= CLEANUP =================
@@ -1610,14 +1799,16 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 
       releaseWakeLock();
 
-      timers.forEach((id) => clearTimeout(id));
+      timers.forEach((id) => clearTimeout(id)); // Includes the status, close-confirm and SPA re-sync timers
       timers.clear();
+      idleTimer = resizeTimer = orientTimer = labelTimer = navTimer = closeConfirm = 0;
 
       for (let i = listeners.length - 1; i >= 0; i--) {
         const [t, type, fn, opts] = listeners[i];
         try { t.removeEventListener(type, fn, opts); } catch (_) {}
       }
       listeners.length = 0;
+      unhookHistory();
       setTarget(null); // Removes the container's progress scroll listener
       actions.clear();
       stepDirs.clear();
@@ -1633,9 +1824,11 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       penFiredBtn = null;
       hold = null;
       holdBlock = null;
+      closeHold = null;
       scrub = null;
       tap = null;
       lastTap = null;
+      labelOverride = null;
     }
   }
 })();
