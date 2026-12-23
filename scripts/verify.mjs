@@ -14,12 +14,15 @@
 //   7. Phase 3 reading progress, run against all three files: collapsed-button ring + toolbar bar in sync,
 //      window and container targets (listener moves on a target switch), non-scrollable / odd values,
 //      lazy-load easing (paused and playing), no idle animation frames, destroy() cleanup
-//   8. Phase 4, run against all three files: per-site auto-open pin ("Auto On" / "Auto Off" status),
-//      bookmarklet pin -> userscript unlock, close tap vs long press, auto-launch Silent Start / last used
+//   8. Phase 4, run against all three files: per-site Auto-Open switch ("Auto On" / "Auto Off" status),
+//      bookmarklet -> userscript unlock, close tap vs long press, auto-launch Silent Start / last used
 //      state, SPA navigation (pathname only, detached containers), history wrapper cleanup and chaining
-//   9. v2.0.0 release readiness: versions in sync, auto-update URLs point at the published raw file,
-//      no network APIs or remote URLs in the in-page JavaScript, settings stored in localStorage only,
-//      README documents v2.0.0, all three install options and links that resolve
+//   9. v2.1.0, run against all three files: simplified toolbar and settings popover (open / close / auto-close,
+//      indicator, positioning), autoNext persistence and v2.0.0 records, next-chapter detection and its safety
+//      guards, 5-second countdown toast, single-use Auto-Resume flag (page loads and SPA transitions)
+//  10. v2.1.0 release readiness: versions in sync, auto-update URLs point at the published raw file,
+//      no network APIs or remote URLs in the in-page JavaScript, settings stored in localStorage only
+//      (sessionStorage: the Auto-Resume flag), README / PRIVACY / CHANGELOG document v2.1.0, links resolve
 //
 // Usage: npm run verify   (Node built-ins + terser only)
 
@@ -33,7 +36,8 @@ const STORAGE_KEY = 'mwAutoScroll.v1';
 const INSTANCE_KEY = '__mwAutoScrollInstance__';
 const HOST_TAG = 'mw-autoscroll-host';
 const BOOKMARKLET_PREFIX = 'javascript:';
-const RELEASE_VERSION = '2.0.0';
+const RESUME_KEY = 'mwAutoScroll.resume';
+const RELEASE_VERSION = '2.1.0';
 const USERSCRIPT_RAW_URL = 'https://raw.githubusercontent.com/nexxus61/safari-auto-scroll/main/auto-scroll.user.js';
 const ROUTINEHUB_URL = 'https://routinehub.co/shortcut/27329/';
 
@@ -158,6 +162,7 @@ class FakeElement extends FakeEventTarget {
   set className(v) { this.classList._set = new Set(String(v).split(/\s+/).filter(Boolean)); }
   get parentElement() { return this.parentNode instanceof FakeElement ? this.parentNode : null; }
   get children() { return this.childNodes; }
+  get disabled() { return this.attributes.has('disabled'); }
   setAttribute(k, v) {
     this.attributes.set(k, String(v));
     if (k === 'class') this.className = v; // like the DOM: the class attribute and classList are the same
@@ -202,7 +207,16 @@ class FakeElement extends FakeEventTarget {
     }
     return null;
   }
-  querySelectorAll() { return descendants(this); }
+  querySelectorAll(sel) { return selectTags(this, sel); }
+  // element.click(): a disabled button does nothing; an <a> follows its href unless a handler prevents it.
+  // `_action` stands in for the page's own click handler (e.g. a router calling history.pushState)
+  click() {
+    if (this.disabled) return;
+    this._env.log.clicks.push(this);
+    const evt = dispatch(this._env, this, 'click');
+    if (this._action) this._action();
+    else if (this.localName === 'a' && !evt.defaultPrevented) this._env.navigate('click', this.getAttribute('href'));
+  }
   setPointerCapture() {}
   releasePointerCapture() {}
 }
@@ -238,6 +252,7 @@ class FakeDocument extends FakeEventTarget {
     assert(/^[a-z][a-z0-9-]*$/.test(sel), `fake DOM only supports tag selectors, got ${sel}`);
     return descendants(this.documentElement).find((n) => n.localName === sel) || null;
   }
+  querySelectorAll(sel) { return selectTags(this.documentElement, sel); }
 }
 
 // History methods live on the prototype like in a browser, so restoring them can be checked exactly
@@ -270,16 +285,28 @@ function descendants(node) {
   return out;
 }
 
-// storage: 'ok' | 'absent' | 'getItemThrows' | 'accessThrows'
-function createEnv({ stored, storage = 'ok', completion = false, failCreateElement = false } = {}) {
+// '*' or a list of tag names ("a, button"), in document order. Shadow roots are not searched, like in a browser.
+function selectTags(node, sel) {
+  if (sel === '*') return descendants(node);
+  const tags = sel.split(',').map((t) => t.trim());
+  assert(tags.every((t) => /^[a-z][a-z0-9-]*$/.test(t)), `fake DOM only supports tag selectors, got ${sel}`);
+  return descendants(node).filter((n) => tags.includes(n.localName));
+}
+
+const EPOCH = 1.7e12; // Date.now() of virtual time 0
+
+// storage: 'ok' | 'absent' | 'getItemThrows' | 'accessThrows' (localStorage and sessionStorage alike)
+// session / clock: the sessionStorage map and virtual time to continue with (the next page in the same tab)
+function createEnv({ stored, storage = 'ok', completion = false, failCreateElement = false, session = new Map(), clock = 1000, url = '/' } = {}) {
   const env = {
     failCreateElement,
     store: new Map(),
+    session,
     timers: new Map(),
     rafs: new Map(), // Pending requestAnimationFrame callbacks; env.frame() runs them
     log: null
   };
-  env.log = { documentAccess: 0, listenersAdded: 0, mutations: 0, created: 0, shadowRoots: 0, dispatched: [], warnings: [], completionCalls: 0, storageWrites: 0, historyCalls: 0 };
+  env.log = { documentAccess: 0, listenersAdded: 0, mutations: 0, created: 0, shadowRoots: 0, dispatched: [], warnings: [], completionCalls: 0, storageWrites: 0, historyCalls: 0, sessionAccess: 0, clicks: [], navigations: [] };
   env.document = new FakeDocument(env);
   env.log.mutations = 0; // <html><body> setup is not a mutation by the script under test
   if (stored !== undefined) env.store.set(STORAGE_KEY, stored);
@@ -297,15 +324,36 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
     },
     removeItem: (k) => env.store.delete(k)
   };
-  let clock = 1000;
+  const sessionStorage = {
+    getItem: (k) => {
+      if (storage === 'getItemThrows') throw new Error('SecurityError (test)');
+      return session.has(k) ? session.get(k) : null;
+    },
+    setItem: (k, v) => {
+      if (storage === 'getItemThrows') throw new Error('SecurityError (test)');
+      session.set(k, String(v));
+    },
+    removeItem: (k) => session.delete(k)
+  };
   let nextTimer = 1;
-  const location = { pathname: '/', search: '', hash: '' };
+  const location = {
+    pathname: '/', search: '', hash: '', hostname: 'example.test',
+    get href() { return `https://example.test${this.pathname}${this.search}${this.hash}`; },
+    assign: (to) => env.navigate('assign', to)
+  };
+  // Full-page navigations are only recorded (absolute URL); a test opens the next page itself (see nextPage)
+  env.navigate = (how, to) => {
+    env.log.navigations.push({ how, url: new URL(String(to), location.href).href, flag: session.get(RESUME_KEY) });
+  };
+  env.clock = () => clock;
+  env.dateNow = () => EPOCH + clock;
   // Like history.pushState(): a relative or absolute URL, resolved against the current one; null keeps it
   env.setUrl = (url) => {
     if (url === undefined || url === null) return;
-    const u = new URL(String(url), `https://example.test${location.pathname}${location.search}${location.hash}`);
+    const u = new URL(String(url), location.href);
     Object.assign(location, { pathname: u.pathname, search: u.search, hash: u.hash });
   };
+  env.setUrl(url);
 
   const sandbox = {
     innerWidth: 390,
@@ -317,8 +365,10 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
     performance: { now: () => (clock += 1) },
     console: { warn: (...a) => env.log.warnings.push(a.map(String).join(' ')), log() {}, error() {} },
     CustomEvent: FakeEvent,
+    URL,
+    Date: { now: () => EPOCH + clock },
     // A node's `_cs` overrides the defaults (e.g. overflowY: 'auto' for a scrollable container)
-    getComputedStyle: (n) => Object.assign({ touchAction: 'auto', overflowY: 'visible', display: 'block', visibility: 'visible' }, n && n._cs),
+    getComputedStyle: (n) => Object.assign({ touchAction: 'auto', overflowY: 'visible', display: 'block', visibility: 'visible', pointerEvents: 'auto' }, n && n._cs),
     setTimeout: (fn, ms) => { const id = nextTimer++; env.timers.set(id, { fn, ms, due: clock + (ms || 0) }); return id; },
     clearTimeout: (id) => { env.timers.delete(id); },
     requestAnimationFrame: (fn) => { const id = nextTimer++; env.rafs.set(id, fn); return id; },
@@ -343,6 +393,14 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
     get() {
       if (storage === 'accessThrows') throw new Error('SecurityError (test)');
       return storage === 'absent' ? undefined : localStorage;
+    }
+  });
+  Object.defineProperty(sandbox, 'sessionStorage', {
+    enumerable: true,
+    get() {
+      env.log.sessionAccess++;
+      if (storage === 'accessThrows') throw new Error('SecurityError (test)');
+      return storage === 'absent' ? undefined : sessionStorage;
     }
   });
   if (completion) sandbox.completion = () => { env.log.completionCalls++; };
@@ -461,14 +519,23 @@ function eventPath(env, node) {
   return path;
 }
 
+function shadowRootOf(node) {
+  for (let n = node; n; n = n.parentNode) if (n instanceof FakeShadowRoot) return n;
+  return null;
+}
+
 // Dispatches a pointer-style event like a browser: capture phase from window down, the target,
-// then the bubble phase, honouring stopPropagation() (the toolbar stops pointerdown/up from bubbling)
+// then the bubble phase, honouring stopPropagation() (the toolbar stops pointerdown/up from bubbling).
+// Outside the toolbar's closed shadow root, listeners see its host as the target (retargeting).
 function dispatch(env, node, type, init) {
   const evt = new FakeEvent(type);
   Object.assign(evt, { bubbles: true, pointerId: 1, pointerType: 'touch', button: 0, clientX: 0, clientY: 0 }, init);
-  evt.target = node;
   const path = eventPath(env, node);
+  const shadow = shadowRootOf(node);
   const run = (t, phase) => {
+    const inside = !shadow || shadowRootOf(t) === shadow;
+    evt.target = inside ? node : shadow.host;
+    evt.composedPath = () => (inside ? path.slice() : path.slice(path.indexOf(shadow.host)));
     evt.currentTarget = t;
     for (const l of t._listeners.slice()) {
       if (l.type !== type || !t._listeners.includes(l)) continue;
@@ -484,16 +551,16 @@ function dispatch(env, node, type, init) {
 
 // Opens the toolbar from `artifact` with the given saved settings (autoOpen so the userscript opens too).
 // `setup(env)` runs before the script, e.g. to give the page a scroll height.
-function openToolbar(artifact, settings, setup) {
+function openToolbar(artifact, settings, setup, envOptions) {
   const stored = JSON.stringify(Object.assign({
     v: 2, speed: 1, profile: 'normal', x: 100, y: 300, collapsed: false, layout: 'horizontal', autoOpen: true, hasCustomized: true
   }, settings));
-  return openStored(artifact, stored, setup);
+  return openStored(artifact, stored, setup, envOptions);
 }
 
 // Same, with the raw stored record (undefined = a site never seen before)
-function openStored(artifact, stored, setup) {
-  const env = createEnv({ stored });
+function openStored(artifact, stored, setup, envOptions) {
+  const env = createEnv(Object.assign({ stored }, envOptions));
   if (setup) setup(env);
   runIn(env, artifact.code, artifact.name);
   const host = env.host();
@@ -513,9 +580,19 @@ function openStored(artifact, stored, setup) {
     grip: byClass('grip'),
     bar: byClass('bar'),
     wrap: byClass('wrap'),
-    pin: findButton(env, 'Auto-open on this site'),
+    more: findButton(env, 'More settings'),
+    pop: byClass('pop'),
+    autoOpen: findButton(env, 'Auto-Open'),
+    autoNext: findButton(env, 'Auto-Next'),
+    vertical: findButton(env, 'Vertical Layout'),
+    toast: byClass('toast'),
+    now: findButton(env, 'Now, go to the next chapter'),
+    cancel: findButton(env, 'Cancel'),
     close: findButton(env, 'Close'),
     fab: byClass('fab'),
+    popOpen: () => byClass('pop').classList.contains('on'),
+    // The countdown text while the toast is up, otherwise null
+    countdown: () => (byClass('toast').classList.contains('on') ? byClass('toast-text').textContent : null),
     text: () => byClass('speed').textContent,
     playing: () => byClass('wrap').classList.contains('is-playing'),
     speed: () => inst.getSettings().speed,
@@ -705,7 +782,7 @@ async function main() {
   const expectedMeta = {
     name: 'Auto-Scroll for Safari',
     namespace: 'https://github.com/nexxus61/safari-auto-scroll',
-    version: '2.0.0',
+    version: RELEASE_VERSION,
     description: 'Floating frosted-glass auto-scroll toolbar for Safari on iOS & iPadOS with per-site auto-open.',
     author: 'Nexxus',
     match: '*://*/*',
@@ -877,7 +954,7 @@ async function main() {
         assert(saved, 'settings not saved');
         for (const [k, v] of Object.entries(c.expect)) assertEqual(saved[k], v, `saved.${k}`);
         const keys = Object.keys(saved).sort();
-        assertEqual(keys, ['autoOpen', 'collapsed', 'hasCustomized', 'layout', 'profile', 'speed', 'v', 'x', 'y'], 'saved fields');
+        assertEqual(keys, ['autoNext', 'autoOpen', 'collapsed', 'hasCustomized', 'layout', 'profile', 'speed', 'v', 'x', 'y'], 'saved fields');
       });
     }
     await check(`${a.name}: blocked storage still opens the toolbar`, () => {
@@ -1383,8 +1460,9 @@ async function main() {
     const wrap = descendants(env.host().shadow).find((n) => n.classList.contains('wrap'));
     const classes = (n) => n.childNodes.map((c) => c.className);
     assertEqual(classes(wrap), ['bar', 'prog', 'fab'], 'toolbar children');
-    // Phase 4 adds the auto-open pin ('on': this site has autoOpen) before the layout button
-    assertEqual(classes(wrap.childNodes[0]), ['grip', 'play', 'sep', 'seg', 'sep', 'step', 'speed', 'step', 'sep', 'pin on', 'layout', 'collapse', 'close'], 'bar children');
+    // v2.1.0: one More button ('on': this site has autoOpen) replaces the pin and layout buttons
+    assertEqual(classes(wrap.childNodes[0]), ['grip', 'play', 'sep', 'seg', 'sep', 'step', 'speed', 'step', 'sep', 'more on', 'collapse', 'close'], 'bar children');
+    assertEqual(classes(wrap.parentNode).filter((c) => c).map((c) => c.split(' ')[0]), ['wrap', 'pop', 'toast'], 'popover and toast are siblings of the toolbar');
     assertEqual(classes(wrap.childNodes[1]), ['pf ph', 'pf pv'], 'progress bar children');
     assertEqual(classes(wrap.childNodes[2]), ['i-play', 'i-pause', 'ring'], 'collapsed button children');
     assertEqual(wrap.childNodes[1].getAttribute('aria-hidden'), 'true', 'progress bar aria-hidden');
@@ -1423,14 +1501,14 @@ async function main() {
       env.frame();
       assert(!tb.wrap.classList.contains('collapsed'), 'not expanded');
       assertEqual(progressOf(env), 0.2, 'progress after expanding');
-      click(env, 'Switch to vertical layout');
+      click(env, 'Vertical Layout');
       env.frame();
       assert(tb.wrap.classList.contains('is-vertical'), 'not vertical');
       assertEqual(progressOf(env), 0.2, 'progress after switching to vertical');
       scrollWindow(env, 4000);
       env.frame();
       assertEqual(progressOf(env), 0.8, 'progress in the vertical layout');
-      click(env, 'Switch to horizontal layout');
+      click(env, 'Vertical Layout');
       env.frame();
       assertEqual(progressOf(env), 0.8, 'progress after switching back to horizontal');
       // Rotation / resize: the viewport grows by 200 px, so the maximum scroll shrinks to 4800 px
@@ -1702,8 +1780,8 @@ async function main() {
     });
   }
 
-  section('11. Runtime: Phase 4 auto-open pin, close long press, auto-launch start, SPA navigation');
-  const PIN_LABEL = 'Auto-open on this site';
+  section('11. Runtime: Phase 4 Auto-Open switch, close long press, auto-launch start, SPA navigation');
+  const AUTO_OPEN = 'Auto-Open';
   const statusTimers = (env) => [...env.timers.values()].filter((t) => t.ms === 1500).length;
   const resyncTimers = (env) => [...env.timers.values()].filter((t) => t.ms === 250).length;
   const ownMethod = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
@@ -1711,7 +1789,7 @@ async function main() {
     const s = JSON.parse(raw);
     return !!s && typeof s === 'object' && s.autoOpen === true && typeof s.hasCustomized === 'boolean';
   };
-  // A pinned site the user never customized, as the pin writes it
+  // A site with Auto-Open on that the user never customized, as the switch writes it
   const pinnedFresh = JSON.stringify({ v: 2, speed: 1, profile: 'normal', x: null, y: null, collapsed: false, layout: null, autoOpen: true, hasCustomized: false });
   // Runs frames until the bottom-of-page "End" notice shows (or gives up)
   const runToEnd = (tb) => {
@@ -1734,25 +1812,7 @@ async function main() {
   const flush = () => new Promise((r) => setImmediate(r));
 
   // ---- structure / CSS ----
-  await check('Pin button: inline currentColor SVG (no emoji), aria-pressed + label + title, placed before the layout button', () => {
-    const env = createEnv({ stored: enabled });
-    runIn(env, source, SOURCE_FILE);
-    const pin = findButton(env, PIN_LABEL);
-    assertEqual([pin.getAttribute('type'), pin.getAttribute('title'), pin.getAttribute('aria-pressed')], ['button', PIN_LABEL, 'true'], '[type, title, aria-pressed]');
-    assert(pin.classList.contains('pin') && pin.classList.contains('on'), 'pin must have the "pin on" classes for an enabled site');
-    assertEqual(pin.textContent, '', 'pin text (no emoji)');
-    assertEqual(pin.childNodes.length, 1, 'pin children');
-    const svg = pin.childNodes[0];
-    assertEqual([svg.localName, svg.getAttribute('aria-hidden'), svg.getAttribute('viewBox')], ['svg', 'true', '0 0 24 24'], 'pin icon');
-    const path = svg.childNodes[0];
-    assertEqual([path.localName, path.getAttribute('stroke'), path.getAttribute('fill')], ['path', 'currentColor', 'none'], 'pin path');
-    assert(!/[^\x20-\x7E]/.test(path.getAttribute('d')), 'pin path must be ASCII');
-    const bar = pin.parentNode;
-    const i = bar.childNodes.indexOf(pin);
-    assertEqual([bar.childNodes[i - 1].className, bar.childNodes[i + 1].className], ['sep', 'layout'], 'pin neighbours');
-    assertEqual(findButton(env, 'Close').getAttribute('title'), 'Close (hold to turn off auto-open)', 'close title');
-  });
-  await check('"Auto On" / "Auto Off" keep the speed label box: nowrap, smaller text with a pinned line-height, after the vertical rule', () => {
+  await check('"Auto On" / "Auto Off" / "Next On" / "Next Off" keep the speed label box: nowrap, smaller text with a pinned line-height, after the vertical rule', () => {
     const rules = cssRules(source);
     const has = (sel, decl) => assert((rules.get(sel) || '').includes(decl), `CSS rule "${sel}" must contain "${decl}"`);
     has('.speed', 'white-space: nowrap');
@@ -1760,24 +1820,22 @@ async function main() {
     has('.wrap .speed.msg', 'font-size: 12px');
     has('.wrap .speed.msg', 'line-height: 14px');
     has('.wrap.is-vertical .speed', 'font-size: 14px');
-    has('.pin', 'padding: 0');
-    has('.pin.on path', 'fill: currentColor');
     const css = /const CSS = `([^`]*)`;/.exec(source)[1];
     // Same specificity (0,3,0): the .msg rule wins in the vertical layout only because it comes later
     assert(css.indexOf('.wrap .speed.msg') > css.indexOf('.wrap.is-vertical .speed {'), '.wrap .speed.msg must follow .wrap.is-vertical .speed');
     // Rough width of "Auto Off" in 12px semibold (SF Pro advance widths, em): must fit the 56px label
-    const em = { A: 0.66, u: 0.58, t: 0.36, o: 0.6, ' ': 0.27, O: 0.76, f: 0.33, n: 0.58 };
-    for (const msg of ['Auto On', 'Auto Off']) {
+    const em = { A: 0.66, N: 0.74, e: 0.57, x: 0.55, u: 0.58, t: 0.36, o: 0.6, ' ': 0.27, O: 0.76, f: 0.33, n: 0.58 };
+    for (const msg of ['Auto On', 'Auto Off', 'Next On', 'Next Off']) {
       const w = [...msg].reduce((sum, c) => sum + em[c], 0) * 12;
       assert(w < 50, `"${msg}" is about ${w.toFixed(1)}px wide, too close to the 56px speed label`);
     }
   });
 
   for (const a of artifacts) {
-    // ---- pin toggle ----
-    await check(`${a.name}: Pin toggles autoOpen (finger, mouse, Apple Pencil, no double firing) with aria-pressed and "Auto On" / "Auto Off" for ~1.5 s`, () => {
+    // ---- Auto-Open switch ----
+    await check(`${a.name}: the Auto-Open switch toggles autoOpen (finger, mouse, Apple Pencil, no double firing) with aria-checked and "Auto On" / "Auto Off" for ~1.5 s`, () => {
       for (const kind of POINTERS) {
-        // Manual files: a site never seen before. Userscript: a pinned site the user customized.
+        // Manual files: a site never seen before. Userscript: a customized site with Auto-Open on.
         const fresh = a.mode === 'manual';
         const tb = fresh ? openStored(a, undefined) : openToolbar(a);
         const start = tb.inst.getSettings();
@@ -1785,15 +1843,15 @@ async function main() {
         assertEqual([start.autoOpen, customized], fresh ? [false, false] : [true, true], `${kind.name}: start [autoOpen, hasCustomized]`);
         let on = start.autoOpen;
         for (let n = 1; n <= 2; n++) {
-          tap(tb, tb.pin, kind);
+          tap(tb, tb.autoOpen, kind);
           on = !on;
           const msg = on ? 'Auto On' : 'Auto Off';
           const saved = tb.env.saved();
           assertEqual([tb.inst.getSettings().autoOpen, saved.autoOpen], [on, on], `${kind.name}: tap ${n} [autoOpen, saved autoOpen]`);
           assertEqual([saved.hasCustomized, tb.inst.getSettings().hasCustomized], [customized, customized], `${kind.name}: tap ${n} hasCustomized`);
           assertEqual(tb.writes(), n, `${kind.name}: tap ${n} storage writes`);
-          assertEqual(tb.pin.getAttribute('aria-pressed'), String(on), `${kind.name}: tap ${n} aria-pressed`);
-          assertEqual(tb.pin.classList.contains('on'), on, `${kind.name}: tap ${n} active class`);
+          assertEqual(tb.autoOpen.getAttribute('aria-checked'), String(on), `${kind.name}: tap ${n} aria-checked`);
+          assertEqual(tb.autoOpen.classList.contains('on'), on, `${kind.name}: tap ${n} active class`);
           assertEqual([tb.text(), tb.label.classList.contains('msg')], [msg, true], `${kind.name}: tap ${n} [label, msg class]`);
           if (fresh) {
             // A site that is not customized stores the defaults (plus autoOpen), not the computed position
@@ -1811,7 +1869,7 @@ async function main() {
     await check(`${a.name}: a speed change (+, -, preset, hold, scrub start) cancels the status at once`, () => {
       for (const how of ['+', '-', 'preset', 'hold', 'scrub']) {
         const tb = openToolbar(a);
-        tap(tb, tb.pin, POINTERS[0]);
+        tap(tb, tb.autoOpen, POINTERS[0]);
         assertEqual(tb.text(), 'Auto Off', `${how}: status`);
         assertEqual(statusTimers(tb.env), 1, `${how}: status timers`);
         let expected;
@@ -1848,13 +1906,13 @@ async function main() {
       let tb = openToolbar(a, {}, (env) => windowPage(env, { top: 5000 }));
       tb.inst.toggle();
       runToEnd(tb);
-      tap(tb, tb.pin, POINTERS[0]);
+      tap(tb, tb.autoOpen, POINTERS[0]);
       assertEqual([tb.text(), tb.label.classList.contains('msg')], ['Auto Off', true], 'status over End');
       tb.env.advance(1600);
       assertEqual([tb.text(), tb.label.classList.contains('msg')], ['1.0x', false], 'label after the status (not End again)');
 
       tb = openToolbar(a, {}, (env) => windowPage(env, { top: 5000 }));
-      tap(tb, tb.pin, POINTERS[0]);
+      tap(tb, tb.autoOpen, POINTERS[0]);
       tb.inst.toggle(); // play clears the status (like it clears End)
       assertEqual([tb.text(), tb.label.classList.contains('msg')], ['1.0x', false], 'label after play');
       runToEnd(tb);
@@ -1864,13 +1922,13 @@ async function main() {
       assertEqual(tb.env.log.warnings, [], 'warnings');
     });
 
-    await check(`${a.name}: toggling Pin resets the inactivity dim timer`, () => {
+    await check(`${a.name}: toggling Auto-Open resets the inactivity dim timer`, () => {
       const tb = openToolbar(a);
       tb.env.advance(3000);
       assert(!tb.wrap.classList.contains('dim'), 'dimmed too early');
-      tap(tb, tb.pin, POINTERS[3]); // Apple Pencil without a click
+      tap(tb, tb.autoOpen, POINTERS[3]); // Apple Pencil without a click
       tb.env.advance(3300);
-      assert(!tb.wrap.classList.contains('dim'), 'dim timer was not reset by the pin');
+      assert(!tb.wrap.classList.contains('dim'), 'dim timer was not reset by the switch');
       tb.env.advance(400);
       assert(tb.wrap.classList.contains('dim'), 'not dimmed after 3.5 s idle');
     });
@@ -1883,7 +1941,7 @@ async function main() {
       tb.bar.scrollHeight = 900; // taller than innerHeight 844 - 2 * 8 px edges
       tb.fire(env.windowTarget, 'resize', { bubbles: false });
       assert(!vertical(), 'vertical bar kept although it does not fit');
-      assertEqual(findButton(env, 'Switch to vertical layout').getAttribute('aria-label'), 'Switch to vertical layout', 'layout button label');
+      assertEqual(tb.vertical.getAttribute('aria-checked'), 'true', 'the switch shows the saved choice');
       // The speed label scrubs along the bar that is shown: right = faster
       const p = press(tb, tb.label, 'touch', 60, 20);
       p.move(105, 20);
@@ -1931,7 +1989,7 @@ async function main() {
         const saved = tb.env.saved();
         assertEqual([saved.autoOpen, saved.hasCustomized, tb.writes()], [false, true, 1], `${kind.name}: saved [autoOpen, hasCustomized], writes`);
         assertEqual([tb.text(), tb.label.classList.contains('msg')], ['Auto Off', true], `${kind.name}: [label, msg class]`);
-        assertEqual(tb.pin.getAttribute('aria-pressed'), 'false', `${kind.name}: pin aria-pressed`);
+        assertEqual(tb.autoOpen.getAttribute('aria-checked'), 'false', `${kind.name}: Auto-Open aria-checked`);
         assert(!tb.wrap.classList.contains('dim'), `${kind.name}: dimmed`);
         p.release();
         if (kind.click) p.click();
@@ -1946,14 +2004,14 @@ async function main() {
     });
 
     await check(`${a.name}: long press when autoOpen is already off still confirms "Auto Off" and closes, without marking the site customized`, () => {
-      // Manual files: a fresh site that was pinned (hasCustomized false). Userscript: a customized site.
+      // Manual files: a fresh site with Auto-Open turned on (hasCustomized false). Userscript: a customized site.
       const tb = a.mode === 'manual' ? openStored(a, undefined) : openToolbar(a);
       const customized = tb.inst.getSettings().hasCustomized;
       if (a.mode === 'manual') {
-        tap(tb, tb.pin, POINTERS[0]); // on
+        tap(tb, tb.autoOpen, POINTERS[0]); // on
         tb.env.advance(1600);
       }
-      tap(tb, tb.pin, POINTERS[0]); // off
+      tap(tb, tb.autoOpen, POINTERS[0]); // off
       tb.env.advance(1600);
       assertEqual([tb.inst.getSettings().autoOpen, tb.text()], [false, '1.0x'], '[autoOpen, label] before the long press');
       const writes = tb.writes();
@@ -2029,12 +2087,12 @@ async function main() {
     });
   }
 
-  // ---- bookmarklet pin -> userscript ----
+  // ---- bookmarklet -> userscript ----
   for (const a of manualArtifacts) {
     await check(`${a.name} -> ${USERSCRIPT_FILE}: pinning a fresh site unlocks the userscript on the next load (Silent Start); unpinning locks it again`, () => {
       const env = createEnv({ completion: true });
       runIn(env, a.code, a.name);
-      click(env, PIN_LABEL);
+      click(env, AUTO_OPEN);
       const record = env.store.get(STORAGE_KEY);
       const saved = JSON.parse(record);
       assertEqual([saved.autoOpen, saved.hasCustomized], [true, false], 'pinned record [autoOpen, hasCustomized]');
@@ -2048,7 +2106,7 @@ async function main() {
       assert(wrap.classList.contains('collapsed') && wrap.classList.contains('dim') && !wrap.classList.contains('is-playing'), 'expected Silent Start: collapsed, dimmed, paused');
       assertEqual([next.log.storageWrites, next.store.get(STORAGE_KEY), next.log.completionCalls], [0, record, 0], '[writes, stored record, completion() calls]');
 
-      click(env, PIN_LABEL); // unpin
+      click(env, AUTO_OPEN); // unpin
       const off = env.store.get(STORAGE_KEY);
       assert(!guardAccepts(off), 'the guard still accepts the unpinned record');
       const third = createEnv({ stored: off });
@@ -2113,7 +2171,7 @@ async function main() {
       const wrap = descendants(env.host().shadow).find((n) => n.classList.contains('wrap'));
       assert(!wrap.classList.contains('collapsed') && !wrap.classList.contains('dim'), 'manual launch must open expanded and undimmed');
       assertEqual([env.instance().launchMode, env.log.completionCalls, env.log.storageWrites], ['manual', 1, 0], '[launchMode, completion() calls, writes]');
-      assertEqual(findButton(env, PIN_LABEL).getAttribute('aria-pressed'), 'true', 'pin aria-pressed');
+      assertEqual(findButton(env, AUTO_OPEN).getAttribute('aria-checked'), 'true', 'Auto-Open aria-checked');
     });
   }
 
@@ -2243,7 +2301,7 @@ async function main() {
       assertEqual(env.sandbox.location.pathname, '/novel/12', 'pathname');
       tb.inst.toggle();
       // While paused, a status message is not cleared by a hash change either
-      tap(tb, tb.pin, POINTERS[0]);
+      tap(tb, tb.autoOpen, POINTERS[0]);
       env.hashTo('#panel-16');
       assertEqual(tb.text(), 'Auto Off', 'status after a hash change');
       assertEqual(env.log.warnings, [], 'warnings');
@@ -2356,7 +2414,7 @@ async function main() {
     await check(`${a.name}: destroy() with the status, close-confirm and SPA re-sync timers pending leaves nothing behind`, () => {
       const tb = openToolbar(a, {}, (env) => windowPage(env));
       const { env } = tb;
-      tap(tb, tb.pin, POINTERS[0]); // status timer
+      tap(tb, tb.autoOpen, POINTERS[0]); // status timer
       env.sandbox.history.pushState(null, '', '/next'); // re-sync timer + progress frame
       const p = press(tb, tb.close, 'touch');
       env.advance(660); // long press fired: close-confirm timer
@@ -2396,7 +2454,964 @@ async function main() {
     }
   });
 
-  section(`12. v${RELEASE_VERSION} release readiness`);
+  // =========================================================================
+  // v2.1.0
+  // =========================================================================
+  const TITLE = 'Now, go to the next chapter';
+  const userscriptArtifact = artifacts.find((a) => a.mode === 'auto');
+  const classesOf = (n) => n.childNodes.map((c) => c.classList._set.values().next().value);
+  const at = (left, top, width, height) => ({ left, top, right: left + width, bottom: top + height, width, height, x: left, y: top });
+  const px = (node) => [parseFloat(node.style.left), parseFloat(node.style.top)];
+  const overlaps = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+
+  // Adds a page element (default: a visible 120x44 box). attrs.href etc. are set as attributes, like in HTML.
+  function addTo(env, tag, attrs = {}, text = '', { parent, rect, cs, action } = {}) {
+    const n = env.document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    n.textContent = text;
+    if (rect) n._rect = rect;
+    if (cs) n._cs = cs;
+    if (action) n._action = action;
+    (parent || env.document.body).appendChild(n);
+    return n;
+  }
+
+  // Opens the toolbar at the bottom of /read/chapter-1 with autoNext on; `build(env)` adds the page's links
+  const atTheEnd = (a, build, settings, envOptions) => openToolbar(a, Object.assign({ autoNext: true }, settings), (env) => {
+    windowPage(env, { top: 5000 });
+    env.setUrl('/read/chapter-1');
+    if (build) build(env);
+  }, envOptions);
+  const nextLink = (env, opts) => addTo(env, 'a', { href: '/read/chapter-2' }, 'Next Chapter', opts);
+
+  // Plays until the end of the page is confirmed (paused again): 'End', or the countdown text
+  function playToEnd(tb) {
+    if (!tb.playing()) tb.inst.toggle();
+    for (let i = 0; i < 200 && tb.playing(); i++) tb.env.frame();
+    assert(!tb.playing(), 'still playing at the end of the page');
+    return tb.countdown() || tb.text();
+  }
+
+  // Runs animation frames for about `ms` and reports when (if) playback started
+  function runFor(tb, ms) {
+    const t0 = tb.env.clock();
+    let startedAfter = null;
+    while (tb.env.clock() - t0 < ms) {
+      tb.env.frame();
+      if (startedAfter === null && tb.playing()) startedAfter = tb.env.clock() - t0;
+    }
+    return startedAfter;
+  }
+
+  const touchPage = (tb, type = 'touchstart') => {
+    const t = [{ clientX: 10, clientY: 10 }];
+    tb.fire(tb.env.document.body, type, { touches: type === 'touchend' ? [] : t, changedTouches: t });
+  };
+
+  // The next page in the same tab: same sessionStorage and localStorage, `later` ms after `prev`
+  function nextPage(prev, a, { later = 400, url = '/read/chapter-2', top = 0, scrollHeight = 5844, build } = {}) {
+    const env = createEnv({ stored: prev.store.get(STORAGE_KEY), session: prev.session, clock: prev.clock() + later, url });
+    windowPage(env, { scrollHeight, top });
+    if (build) build(env);
+    runIn(env, a.code, a.name);
+    if (!env.host()) return { env };
+    const wrap = descendants(env.host().shadow).find((n) => n.classList.contains('wrap'));
+    return {
+      env, wrap, inst: env.instance(),
+      playing: () => wrap.classList.contains('is-playing'),
+      fire: (node, type, init) => dispatch(env, node, type, init)
+    };
+  }
+  const flagOf = (env) => env.session.get(RESUME_KEY);
+
+  section('12. Runtime: v2.1.0 toolbar, More button and settings popover');
+  await check('the toolbar has a single More button instead of Pin and Layout; the popover has three labeled switches', () => {
+    const env = createEnv({ stored: undefined });
+    runIn(env, source, SOURCE_FILE);
+    const nodes = descendants(env.host().shadow);
+    const byClass = (c) => nodes.find((n) => n.classList.contains(c));
+    const labels = descendants(byClass('bar')).filter((n) => n.localName === 'button').map((n) => n.getAttribute('aria-label'));
+    // v2.0.0 had 10 buttons here: Pin and Layout are gone (-2), More is new (+1)
+    assertEqual(labels, ['Play', 'Slow (0.5x)', 'Normal (1.0x)', 'Fast (2.0x)', 'Decrease speed', 'Increase speed', 'More settings', 'Collapse', 'Close'], 'toolbar buttons');
+    const more = byClass('more');
+    assertEqual([more.getAttribute('aria-expanded'), more.childNodes[0].childNodes.map((n) => n.localName)], ['false', ['circle', 'circle', 'circle']], 'More button [aria-expanded, icon]');
+    const pop = byClass('pop');
+    assertEqual([pop.getAttribute('role'), pop.getAttribute('aria-label'), pop.classList.contains('on')], ['group', 'Settings for this site', false], 'popover [role, label, open]');
+    const rows = pop.childNodes.filter((n) => n.localName === 'button');
+    assertEqual(rows.map((r) => [r.getAttribute('role'), r.getAttribute('aria-label'), r.childNodes[1].childNodes[0].textContent]),
+      [['switch', 'Auto-Open', 'Auto-Open'], ['switch', 'Auto-Next', 'Auto-Next'], ['switch', 'Vertical Layout', 'Vertical Layout']], 'switches [role, label, visible text]');
+    for (const r of rows) assertEqual([r.childNodes[0].localName, r.childNodes[2].className, r.childNodes[1].childNodes[1].textContent.length > 0], ['svg', 'sw', true], 'row [icon, switch, hint]');
+    assertEqual(rows.slice(0, 2).map((r) => r.getAttribute('aria-checked')), ['false', 'false'], 'Auto-Open and Auto-Next default to off');
+    assertEqual(classesOf(byClass('toast')), ['toast-text', 'now', 'cancel'], 'toast children');
+    assertEqual(byClass('now').textContent, 'Now', 'Now button text');
+  });
+  await check('popover and toast share the frosted-glass look, are separate from the dimming toolbar, and are inert when closed', () => {
+    const rules = cssRules(source);
+    const has = (sel, decl) => assert((rules.get(sel) || '').includes(decl), `CSS rule "${sel}" must contain "${decl}"`);
+    has('.wrap, .pop, .toast', 'position: fixed');
+    has('.wrap, .pop, .toast', 'touch-action: none');
+    for (const decl of ['-webkit-backdrop-filter: blur(20px)', 'backdrop-filter: blur(20px)', 'opacity: 0', 'visibility: hidden']) has('.pop, .toast', decl);
+    has('.pop.on, .toast.on', 'visibility: visible');
+    has('.more::after', 'opacity: 0');
+    has('.more.on::after', 'opacity: 1');
+    has('.wrap.dim', 'opacity: .25');
+  });
+
+  for (const a of artifacts) {
+    await check(`${a.name}: More opens and closes the popover, once per tap (finger, mouse, Apple Pencil)`, () => {
+      for (const kind of POINTERS) {
+        const tb = openToolbar(a);
+        for (const open of [true, false, true, false]) {
+          tap(tb, tb.more, kind);
+          assertEqual([tb.popOpen(), tb.more.getAttribute('aria-expanded'), tb.more.classList.contains('open')], [open, String(open), open], `${kind.name}: [open, aria-expanded, highlight]`);
+          tb.env.advance(900);
+        }
+        assertEqual([tb.writes(), tb.env.log.warnings], [0, []], `${kind.name}: [writes, warnings]`);
+      }
+      // VoiceOver and keyboard send a click without any pointer event
+      const tb = openToolbar(a);
+      click(tb.env, 'More settings');
+      assert(tb.popOpen(), 'click only: not opened');
+      click(tb.env, 'More settings');
+      assert(!tb.popOpen(), 'click only: not closed');
+    });
+
+    await check(`${a.name}: every switch works by finger, mouse and Apple Pencil, saves once and keeps the popover open`, () => {
+      for (const kind of POINTERS) {
+        for (const [key, node, read] of [
+          ['autoOpen', 'autoOpen', (r) => r.autoOpen],
+          ['autoNext', 'autoNext', (r) => r.autoNext],
+          ['layout', 'vertical', (r) => r.layout === 'vertical']
+        ]) {
+          const tb = openToolbar(a);
+          tap(tb, tb.more, kind);
+          tb.env.advance(900);
+          const start = read(tb.inst.getSettings());
+          for (let n = 1; n <= 2; n++) {
+            tap(tb, tb[node], kind);
+            const want = n === 1 ? !start : start;
+            assertEqual([read(tb.env.saved()), tb[node].getAttribute('aria-checked'), tb[node].classList.contains('on')], [want, String(want), want], `${kind.name}, ${key}, tap ${n}: [saved, aria-checked, on]`);
+            assertEqual([tb.writes(), tb.popOpen()], [n, true], `${kind.name}, ${key}, tap ${n}: [writes, popover open]`);
+            tb.env.advance(900);
+          }
+          assertEqual(tb.env.log.warnings, [], `${kind.name}, ${key}: warnings`);
+        }
+      }
+    });
+
+    await check(`${a.name}: the popover closes on a tap outside, a toolbar drag, collapsing and other toolbar buttons`, () => {
+      const open = () => {
+        const tb = openToolbar(a);
+        tap(tb, tb.more, POINTERS[0]);
+        assert(tb.popOpen(), 'not opened');
+        return tb;
+      };
+      for (const how of ['touch', 'mouse', 'pen', 'touch event only']) {
+        const tb = open();
+        if (how === 'touch event only') touchPage(tb);
+        else tb.fire(tb.env.document.body, 'pointerdown', { pointerType: how });
+        assertEqual([tb.popOpen(), tb.more.getAttribute('aria-expanded')], [false, 'false'], `page ${how}: [open, aria-expanded]`);
+      }
+      for (const part of ['grip', 'bar']) {
+        const tb = open();
+        const p = press(tb, tb[part], 'touch', 60, 20);
+        p.move(110, 0);
+        assertEqual([tb.popOpen(), tb.wrap.classList.contains('dragging'), tb.pos()], [false, true, [150, 280]], `dragging the ${part}: [open, dragging, position]`);
+        p.release();
+        assert(!tb.popOpen(), `${part}: open again after the drag`);
+      }
+      let tb = open();
+      tap(tb, findButton(tb.env, 'Collapse'), POINTERS[0]);
+      assertEqual([tb.popOpen(), tb.wrap.classList.contains('collapsed')], [false, true], 'collapse: [open, collapsed]');
+      tb = open();
+      click(tb.env, 'Collapse'); // without a pointerdown
+      assert(!tb.popOpen(), 'collapse by VoiceOver: still open');
+      tb = open();
+      tap(tb, tb.plus, POINTERS[0]);
+      assertEqual([tb.popOpen(), tb.speed()], [false, 1.1], 'speed button: [open, speed]');
+      // Pressing the popover itself neither closes it nor drags the toolbar, and page gestures stay out of it
+      tb = open();
+      const p = press(tb, tb.pop, 'touch', 60, 20);
+      p.move(160, 90);
+      p.release();
+      assertEqual([tb.popOpen(), tb.pos(), tb.wrap.classList.contains('dragging')], [true, [100, 300], false], 'pressing the popover: [open, toolbar position, dragging]');
+    });
+
+    await check(`${a.name}: the toolbar does not dim while the popover is open, and dims 3.5 s after it closes`, () => {
+      const tb = openToolbar(a);
+      tap(tb, tb.more, POINTERS[0]);
+      tb.env.advance(9000);
+      assert(!tb.wrap.classList.contains('dim'), 'dimmed behind the open popover');
+      touchPage(tb);
+      tb.env.advance(3300);
+      assert(!tb.wrap.classList.contains('dim'), 'dimmed too early');
+      tb.env.advance(400);
+      assert(tb.wrap.classList.contains('dim'), 'never dims after the popover was open');
+    });
+
+    await check(`${a.name}: the More button shows its accent dot whenever Auto-Open or Auto-Next is on, and only then`, () => {
+      const tb = openToolbar(a); // autoOpen on, autoNext off
+      const dot = () => tb.more.classList.contains('on');
+      assert(dot(), 'Auto-Open on: no indicator after opening');
+      tap(tb, tb.autoNext, POINTERS[0]);
+      assert(dot(), 'both on');
+      tap(tb, tb.autoOpen, POINTERS[0]);
+      assert(dot(), 'only Auto-Next on');
+      tap(tb, tb.autoNext, POINTERS[0]);
+      assert(!dot(), 'both off: indicator still shown');
+      tap(tb, tb.vertical, POINTERS[0]);
+      assert(!dot(), 'the layout switch must not light the indicator');
+      tap(tb, tb.autoOpen, POINTERS[0]);
+      const p = press(tb, tb.close, 'touch');
+      assert(dot(), 'Auto-Open on again');
+      tb.env.advance(660); // long press: Auto Off
+      assert(!dot(), 'the long press on close must clear the indicator');
+      p.release();
+    });
+
+    await check(`${a.name}: the popover opens above / below a horizontal bar and beside a vertical one, never off screen, and never covers More`, () => {
+      const W = 390;
+      const H = 844;
+      const place = (layout, wrapRect, moreRect, popSize = [264, 174]) => {
+        const tb = openToolbar(a, { layout, x: wrapRect.left, y: wrapRect.top });
+        tb.wrap._rect = wrapRect;
+        tb.more._rect = moreRect;
+        tb.pop._rect = at(0, 0, ...popSize);
+        tap(tb, tb.more, POINTERS[0]);
+        const [x, y] = px(tb.pop);
+        return Object.assign(at(x, y, ...popSize), { tb });
+      };
+      // Horizontal, bottom of the screen: above it, centered on the More button
+      let r = place('horizontal', at(8, 700, 374, 50), at(200, 706, 38, 38));
+      assertEqual([r.left, r.top], [87, 518], 'horizontal, bottom');
+      // Horizontal, top of the screen: below it
+      r = place('horizontal', at(8, 8, 374, 50), at(200, 14, 38, 38));
+      assertEqual([r.left, r.top], [87, 66], 'horizontal, top');
+      // More button near an edge: clamped to the 8 px margin
+      r = place('horizontal', at(8, 700, 374, 92), at(344, 748, 38, 38));
+      assertEqual(r.left, W - 264 - 8, 'horizontal, right edge');
+      r = place('horizontal', at(8, 700, 374, 92), at(10, 748, 38, 38));
+      assertEqual(r.left, 8, 'horizontal, left edge');
+      // Vertical, at the left / right edge: beside it
+      r = place('vertical', at(8, 200, 73, 450), at(25, 520, 38, 38));
+      assertEqual([r.left, r.top], [89, 452], 'vertical, left edge');
+      r = place('vertical', at(309, 200, 73, 450), at(326, 520, 38, 38));
+      assertEqual([r.left, r.top], [37, 452], 'vertical, right edge');
+      // Vertical, bottom right corner: beside it, clamped to the bottom
+      r = place('vertical', at(309, 386, 73, 450), at(326, 790, 38, 38));
+      assertEqual(r.top, H - 174 - 8, 'vertical, bottom right corner');
+      // Sweep: always inside the screen, and the More button always stays free to close it
+      for (const layout of ['horizontal', 'vertical']) {
+        const [w, h] = layout === 'horizontal' ? [374, 92] : [73, 450];
+        for (let fx = 0; fx <= 1; fx += 0.25) {
+          for (let fy = 0; fy <= 1; fy += 0.25) {
+            const bar = at(8 + fx * (W - 16 - w), 8 + fy * (H - 16 - h), w, h);
+            const more = layout === 'horizontal' ? at(bar.left + 118, bar.top + 48, 38, 38) : at(bar.left + 17, bar.top + 320, 38, 38);
+            const q = place(layout, bar, more);
+            const where = `${layout} at ${bar.left},${bar.top}`;
+            assert(q.left >= 8 && q.top >= 8 && q.right <= W - 8 && q.bottom <= H - 8, `${where}: popover off screen (${q.left},${q.top})`);
+            assert(!overlaps(q, more), `${where}: popover covers the More button`);
+            if (layout === 'horizontal') assert(!overlaps(q, bar), `${where}: popover covers the bar although there is room`);
+          }
+        }
+      }
+      // A screen smaller than the popover: pinned to the top left margin, height limited
+      const tiny = openToolbar(a);
+      Object.assign(tiny.env.sandbox, { innerWidth: 240, innerHeight: 150 });
+      tiny.pop._rect = at(0, 0, 224, 134);
+      tap(tiny, tiny.more, POINTERS[0]);
+      assertEqual([px(tiny.pop), tiny.pop.style.maxHeight], [[8, 8], '134px'], 'tiny screen [position, max height]');
+      // Rotating the device while it is open puts it back on screen
+      const { tb } = place('horizontal', at(8, 780, 374, 50), at(200, 786, 38, 38));
+      Object.assign(tb.env.sandbox, { innerWidth: 844, innerHeight: 390 });
+      tb.wrap._rect = at(8, 332, 565, 50);
+      tb.more._rect = at(445, 338, 38, 38);
+      tb.fire(tb.env.windowTarget, 'resize', { bubbles: false });
+      assertEqual([px(tb.pop), tb.popOpen()], [[332, 150], true], 'after rotating: [position, open]');
+      assertNoBadValues(tb.env);
+    });
+
+    await check(`${a.name}: Vertical Layout keeps the More button in place, moves the popover along and saves the choice`, () => {
+      const tb = openToolbar(a, { layout: 'horizontal', x: 100, y: 500 });
+      const vertical = () => tb.wrap.classList.contains('is-vertical');
+      const box = (dx, dy, w, h) => { const [x, y] = [parseFloat(tb.wrap.style.left), parseFloat(tb.wrap.style.top)]; return at(x + dx, y + dy, w, h); };
+      tb.wrap.getBoundingClientRect = () => (vertical() ? box(0, 0, 73, 450) : box(0, 0, 280, 92));
+      tb.more.getBoundingClientRect = () => (vertical() ? box(17, 320, 38, 38) : box(118, 48, 38, 38));
+      tb.pop._rect = at(0, 0, 264, 174);
+      tap(tb, tb.more, POINTERS[0]);
+      const before = tb.more.getBoundingClientRect();
+      const popBefore = px(tb.pop);
+      tap(tb, tb.vertical, POINTERS[0]);
+      const after = tb.more.getBoundingClientRect();
+      assertEqual([after.left, after.top], [before.left, before.top], 'More button position after switching');
+      assert(vertical() && tb.popOpen(), 'expected the vertical layout with the popover still open');
+      assert(JSON.stringify(px(tb.pop)) !== JSON.stringify(popBefore), 'the popover did not follow the toolbar');
+      const saved = tb.env.saved();
+      assertEqual([saved.layout, saved.x, saved.y, saved.hasCustomized], ['vertical', 201, 228, true], 'saved [layout, x, y, hasCustomized]');
+      tap(tb, tb.vertical, POINTERS[0]);
+      assertEqual([tb.env.saved().layout, tb.pos()], ['horizontal', [100, 500]], 'switched back [layout, position]');
+    });
+
+    await check(`${a.name}: destroy() with the popover open or the countdown running leaves nothing behind`, () => {
+      const tb = atTheEnd(a, (env) => nextLink(env));
+      playToEnd(tb);
+      assertEqual(tb.countdown(), 'Next in 5s', 'countdown');
+      click(tb.env, 'More settings');
+      const tb2 = atTheEnd(a, (env) => nextLink(env));
+      playToEnd(tb2);
+      for (const t of [tb, tb2]) {
+        t.inst.destroy();
+        assertEqual([t.env.timers.size, t.env.rafs.size, t.env.activeListeners(), !!t.env.host()], [0, 0, 0, false], '[timers, frames, listeners, toolbar]');
+        t.env.advance(8000);
+        assertEqual([t.env.log.navigations, t.env.session.size, t.env.log.warnings], [[], 0, []], '[navigations, session keys, warnings] later');
+      }
+    });
+  }
+
+  section('13. Runtime: v2.1.0 autoNext setting (per site, compatible with v2.0.0)');
+  const sorted = (o) => Object.entries(o).sort(([x], [y]) => (x < y ? -1 : 1));
+  const v200 = { v: 2, speed: 2.5, profile: null, x: 40, y: 60, collapsed: false, layout: 'vertical', autoOpen: true, hasCustomized: true };
+  for (const a of artifacts) {
+    await check(`${a.name}: a v2.0.0 record loads unchanged with autoNext off, and is not rewritten until something changes`, () => {
+      const stored = JSON.stringify(v200);
+      const tb = openStored(a, stored, (env) => windowPage(env));
+      const s = tb.inst.getSettings();
+      for (const [k, v] of Object.entries(v200)) if (k !== 'v') assertEqual(s[k], v, `loaded.${k}`);
+      assertEqual([s.autoNext, tb.autoNext.getAttribute('aria-checked'), tb.env.store.get(STORAGE_KEY)], [false, 'false', stored], '[autoNext, switch, stored record]');
+      tap(tb, tb.autoNext, POINTERS[0]);
+      assertEqual(sorted(tb.env.saved()), sorted(Object.assign({}, v200, { autoNext: true })), 'record after turning Auto-Next on (nothing else changes)');
+      assertEqual([tb.text(), tb.label.classList.contains('msg')], ['Next On', true], '[status, msg class]');
+      tap(tb, tb.autoNext, POINTERS[0]);
+      assertEqual([sorted(tb.env.saved()), tb.text()], [sorted(Object.assign({}, v200, { autoNext: false })), 'Next Off'], '[record, status] after turning it off');
+      tb.env.advance(1600);
+      assertEqual(tb.text(), '2.5x', 'label after the status');
+    });
+    await check(`${a.name}: autoNext survives other changes and reloads; only a real true counts`, () => {
+      const tb = openToolbar(a, { autoNext: true });
+      assertEqual([tb.inst.getSettings().autoNext, tb.autoNext.classList.contains('on')], [true, true], '[loaded, switch]');
+      tap(tb, tb.plus, POINTERS[0]);
+      tap(tb, tb.vertical, POINTERS[0]);
+      click(tb.env, 'Collapse');
+      assertEqual([tb.env.saved().autoNext, tb.env.saved().autoOpen], [true, true], 'saved [autoNext, autoOpen] after other changes');
+      const again = openStored(a, tb.env.store.get(STORAGE_KEY));
+      assertEqual(again.inst.getSettings().autoNext, true, 'autoNext after reopening');
+      for (const bad of ['true', 1, null, {}]) {
+        assertEqual(openToolbar(a, { autoNext: bad }).inst.getSettings().autoNext, false, `autoNext ${JSON.stringify(bad)}`);
+      }
+    });
+  }
+  for (const a of manualArtifacts) {
+    await check(`${a.name}: turning Auto-Next on for a new site stores defaults, does not mark it customized, and never unlocks the userscript by itself`, () => {
+      const tb = openStored(a, undefined);
+      tap(tb, tb.autoNext, POINTERS[0]);
+      assertEqual(tb.env.saved(), { v: 2, speed: 1, profile: 'normal', x: null, y: null, collapsed: false, layout: null, autoOpen: false, autoNext: true, hasCustomized: false }, 'record');
+      assert(!guardAccepts(tb.env.store.get(STORAGE_KEY)), 'the userscript guard accepts a site without Auto-Open');
+      tap(tb, tb.autoOpen, POINTERS[0]);
+      assertEqual([tb.env.saved().autoOpen, tb.env.saved().autoNext, tb.env.saved().hasCustomized], [true, true, false], '[autoOpen, autoNext, hasCustomized]');
+      // A legacy v1.1 record never carries it
+      assertEqual(openStored(a, JSON.stringify({ v: 1, speed: 2, autoNext: true })).inst.getSettings().autoNext, false, 'legacy record');
+    });
+  }
+
+  section('14. Runtime: v2.1.0 Auto-Next: next-chapter detection and safety guards');
+  // [name, build(env) -> the element (or '/path' for location.assign) that must be used, or null for "End"]
+  const L = (attrs, text, opts) => (env) => addTo(env, 'a', attrs, text, opts);
+  const B = (attrs, text, opts) => (env) => addTo(env, 'button', attrs, text, opts);
+  const C2 = '/read/chapter-2';
+  const wrapIn = (cls, make) => (env) => make(env, addTo(env, 'div', { class: cls }));
+  const none = (make) => (env) => { make(env); return null; };
+  const detection = [
+    // ---- priority 1: semantic links ----
+    ['<link rel="next">: opened with location.assign', (env) => { addTo(env, 'link', { rel: 'next', href: C2 }); return C2; }],
+    ['<link rel="next"> beats text and class matches', (env) => { L({ href: '/read/chapter-9' }, 'Next Chapter')(env); addTo(env, 'link', { rel: 'next', href: C2 }); return C2; }],
+    ['<link rel="next">: a visible link to the same URL is clicked instead (keeps a single-page site alive)', (env) => { addTo(env, 'link', { rel: 'next', href: C2 }); L({ href: '/read/chapter-9' }, 'Next Chapter')(env); return L({ href: 'https://example.test/read/chapter-2' }, 'Chapter 2')(env); }],
+    ['a[rel="next"] beats text matches', (env) => { L({ href: '/read/chapter-9' }, 'Next Chapter')(env); return L({ rel: 'nofollow NEXT', href: C2 }, 'Chapter 2')(env); }],
+    ['stale <link rel="next"> to this page falls through to a[rel="next"]', (env) => { addTo(env, 'link', { rel: 'next', href: '/read/chapter-1' }); return L({ rel: 'next', href: C2 }, 'x')(env); }],
+    ['hidden a[rel="next"] falls through to a visible text match', (env) => { L({ rel: 'next', href: '/read/chapter-9' }, 'Next', { cs: { display: 'none' } })(env); return nextLink(env); }],
+    ['other <link> tags are ignored', none((env) => { addTo(env, 'link', { rel: 'stylesheet', href: '/next.css' }); addTo(env, 'link', { rel: 'prev', href: '/read/chapter-0' }); })],
+    // ---- priority 2: text ----
+    ...['Next', '  next  ', 'NEXT', 'Next Chapter', 'next chapter \u00bb', 'Next Page', 'Next \u2192', 'Next Episode', 'Next Chapter: The Way Back Home', 'Next chapter 13',
+      'Next: Chapter 13', 'Read next chapter', 'Sonraki', 'Sonraki B\u00f6l\u00fcm', 'SONRAK\u0130 B\u00d6L\u00dcM', 'SONRAKI BOLUM \u00bb', 'sonraki b\u00f6l\u00fcme ge\u00e7', 'Sonraki Sayfa',
+      'S\u0131radaki B\u00f6l\u00fcm', '\u0130leri', '\u2192', '\u203a', '\u00bb', '>>'
+    ].map((t) => [`link text ${JSON.stringify(t)}`, L({ href: C2 }, t)]),
+    ['button text "Next Chapter"', B({}, 'Next Chapter')],
+    ['icon link with aria-label "Next chapter"', L({ href: C2, 'aria-label': 'Next chapter' }, '')],
+    ['arrow link titled with the chapter name', L({ href: C2, title: 'Chapter 2' }, '\u2192')],
+    ['card link: <a><small>Next chapter</small><b>...</b></a>', (env) => { const n = L({ href: C2 }, 'Next chapterThe Storm')(env); addTo(env, 'small', {}, 'Next chapter', { parent: n }); addTo(env, 'b', {}, 'The Storm', { parent: n }); return n; }],
+    ['relative link', L({ href: 'chapter-2' }, 'Next')],
+    ['the www. host of the same site', L({ href: 'https://www.example.test/read/chapter-2' }, 'Next')],
+    // ---- priority 2: class / id ----
+    ...[{ class: 'next-chap' }, { id: 'next_chap' }, { class: 'btn next_page' }, { class: 'btn-next' }, { class: 'ch-next-btn' }, { class: 'nextchap' }, { class: 'chapterNext' }, { class: 'Reader_nextBtn__x1Y2z' }, { class: 'nav-next' }
+    ].map((c) => [`class / id ${JSON.stringify(c)}`, L(Object.assign({ href: C2 }, c), 'Chapter 2: Title')]),
+    // ---- ranking ----
+    ['"Next Chapter" beats a bare arrow, "Next" and a class match', (env) => { L({ href: '/a' }, '\u00bb')(env); L({ href: '/b' }, 'Next')(env); L({ href: '/c', class: 'next' }, 'x')(env); return nextLink(env); }],
+    ['"\u203a" (next) beats "\u00bb" (often last page)', (env) => { L({ href: '/read/chapter-99' }, '\u00bb')(env); return L({ href: C2 }, '\u203a')(env); }],
+    ['of equals, the one closest to the middle of the screen', (env) => { L({ href: '/top' }, 'Next', { rect: at(0, -4000, 80, 40) })(env); const n = L({ href: C2 }, 'Next', { rect: at(0, 700, 80, 40) })(env); L({ href: '/below' }, 'Next', { rect: at(0, 2000, 80, 40) })(env); return n; }],
+    ['an unusable better match falls through to the next best', (env) => { L({ href: '#' }, 'Next Chapter')(env); return L({ href: C2, class: 'btn-next' }, 'Chapter 2')(env); }],
+    // ---- guards: nothing to follow ----
+    ['no links at all', () => null],
+    ['only a previous link', none((env) => { L({ href: '/read/chapter-0', rel: 'prev' }, 'Previous')(env); L({ href: '/read/chapter-0', class: 'prev' }, '\u2190 Prev')(env); L({ href: '/read/chapter-0' }, '\u00d6nceki B\u00f6l\u00fcm')(env); })],
+    ...['#', '#next', '', '   ', 'javascript:void(0)', 'javascript:void(0);', 'javascript:;', 'JavaScript:void(0)', ' javascript:next()', 'mailto:a@example.test', 'http://'
+    ].map((href) => [`dummy href ${JSON.stringify(href)}`, none(L({ href, class: 'next' }, 'Next Chapter'))]),
+    ['no href attribute', none(L({ class: 'next' }, 'Next Chapter'))],
+    ['a non-web link to the same host', none(L({ href: 'ftp://example.test/read/chapter-2' }, 'Next Chapter'))],
+    ...['#', '#next', ''].map((href) => [`dummy href ${JSON.stringify(href)} on a page with <base href="/other/">`, none((env) => { env.document.baseURI = 'https://example.test/other/'; L({ href }, 'Next Chapter')(env); })]),
+    ['a relative link follows <base href>', (env) => { env.document.baseURI = 'https://example.test/series/'; addTo(env, 'link', { rel: 'next', href: 'chapter-2' }); return '/series/chapter-2'; }],
+    // ---- guards: same page (infinite loop on the last chapter) ----
+    ...['/read/chapter-1', '/read/chapter-1/', '/read/chapter-1#top', '/read/chapter-1?next=1', '?page=2', 'https://example.test/read/chapter-1', 'https://www.example.test/read/chapter-1/', '/read/ch%61pter-1', './chapter-1'
+    ].map((href) => [`same page ${JSON.stringify(href)}`, none((env) => { L({ href, rel: 'next' }, 'Next Chapter')(env); addTo(env, 'link', { rel: 'next', href }); })]),
+    ['another website (ad)', none((env) => { L({ href: 'https://ads.test/next', rel: 'next' }, 'Next Chapter')(env); L({ href: '//ads.test/x' }, 'Next')(env); })],
+    // ---- guards: disabled / hidden ----
+    ['disabled button', none(B({ disabled: '' }, 'Next Chapter'))],
+    ['aria-disabled button', none(B({ 'aria-disabled': 'true' }, 'Next Chapter'))],
+    ['aria-disabled link', none(L({ href: C2, 'aria-disabled': 'true' }, 'Next Chapter'))],
+    ['aria-disabled a[rel="next"]', none(L({ href: C2, rel: 'next', 'aria-disabled': 'true' }, 'Next'))],
+    ['class "disabled"', none(L({ href: C2, class: 'btn next_page disabled' }, 'Next'))],
+    ['<li class="disabled"> around the link', none((env) => L({ href: C2 }, 'Next', { parent: addTo(env, 'li', { class: 'page-item disabled' }) })(env))],
+    ['class "disabled:opacity-50" (Tailwind) is not disabled', B({ class: 'disabled:opacity-50' }, 'Next Chapter')],
+    ['aria-disabled="false" is not disabled', B({ 'aria-disabled': 'false' }, 'Next Chapter')],
+    ['display: none', none(L({ href: C2 }, 'Next Chapter', { cs: { display: 'none' } }))],
+    ['visibility: hidden', none(B({}, 'Next Chapter', { cs: { visibility: 'hidden' } }))],
+    ['zero bounding box (hidden parent)', none(L({ href: C2 }, 'Next Chapter', { rect: at(0, 0, 0, 0) }))],
+    ['pointer-events: none', none(L({ href: C2 }, 'Next Chapter', { cs: { pointerEvents: 'none' } }))],
+    // ---- guards: unrelated "next" controls ----
+    ...['slick-next slick-arrow', 'swiper-button-next', 'carousel-control-next', 'owl-next', 'video-next'].map((c) => [`button class ${JSON.stringify(c)}`, none(B({ class: c }, 'Next'))]),
+    ['"Next" inside a carousel', none(wrapIn('related swiper', (env, p) => B({}, 'Next', { parent: p })(env)))],
+    ['"\u00bb" inside comment pagination', none(wrapIn('comments-pagination', (env, p) => L({ href: '/read/chapter-1/comment-page-2' }, '\u00bb', { parent: p })(env)))],
+    ['"Next Chapter" inside a slider-based reader still counts', wrapIn('swiper', (env, p) => L({ href: C2 }, 'Next Chapter', { parent: p })(env))],
+    ['class "next" but the text says something else', none((env) => { L({ href: '/', class: 'next' }, 'Home')(env); L({ href: '/read/chapter-99', class: 'next' }, 'Last')(env); L({ href: '/read/chapter-0', class: 'btn-next' }, 'Previous Chapter')(env); })],
+    ['"\u00bb" labeled "Last page"', none(L({ href: '/read/chapter-99', 'aria-label': 'Last page' }, '\u00bb'))],
+    ['words that only contain "next"', none((env) => { L({ href: '/ctx', class: 'context nextend-login' }, 'Sign in with Next')(env); L({ href: '/n' }, 'Nextcloud setup')(env); L({ href: '/x' }, 'Next chapter release dates and news')(env); })],
+    ['a long text block that starts with "Next"', none(L({ href: '/blog', class: 'next' }, `Next: ${'word '.repeat(60)}`))],
+    ['a button inside a form (never submitted)', none((env) => { const b = B({ class: 'next' }, 'Next')(env); b.form = addTo(env, 'form'); })],
+    ['a download link', none(L({ href: '/read/chapter-2.zip', download: '' }, 'Next Chapter'))],
+    ['a link that opens a new tab is opened in this tab', (env) => { L({ href: C2, target: '_blank' }, 'Next Chapter')(env); return C2; }]
+  ];
+  for (const a of artifacts) {
+    await check(`${a.name}: ${detection.length} pages: finds the right next link or button, or stops with "End" and clicks nothing`, () => {
+      for (const [name, build] of detection) {
+        let expected;
+        const tb = atTheEnd(a, (env) => { expected = build(env); });
+        const { env } = tb;
+        const result = playToEnd(tb);
+        if (expected === null) {
+          assertEqual([result, tb.countdown()], ['End', null], `${name}: [label, countdown]`);
+          env.advance(7000);
+          assertEqual([env.log.clicks.length, env.log.navigations, env.session.size, tb.playing()], [0, [], 0, false], `${name}: [clicks, navigations, session keys, playing]`);
+          assertEqual(tb.text(), '1.0x', `${name}: label after the notice`);
+        } else {
+          assertEqual(result, 'Next in 5s', `${name}: countdown`);
+          env.advance(5100);
+          if (typeof expected === 'string') {
+            assertEqual([env.log.clicks.length, env.log.navigations.map((n) => [n.how, n.url])], [0, [['assign', `https://example.test${expected}`]]], `${name}: [clicks, navigations]`);
+          } else {
+            assert(env.log.clicks.length === 1 && env.log.clicks[0] === expected, `${name}: clicked ${env.log.clicks.map((n) => JSON.stringify(n.textContent)).join(', ') || 'nothing'}`);
+            assertEqual(env.log.navigations.length, expected.localName === 'a' ? 1 : 0, `${name}: navigations`);
+          }
+        }
+        assertEqual(env.log.warnings, [], `${name}: warnings`);
+        tb.inst.destroy();
+      }
+    });
+    await check(`${a.name}: with Auto-Next off, or when scrolling stops before the end, nothing is ever followed`, () => {
+      const tb = atTheEnd(a, (env) => nextLink(env), { autoNext: false });
+      assertEqual([playToEnd(tb), tb.countdown()], ['End', null], 'Auto-Next off: [label, countdown]');
+      tb.env.advance(7000);
+      assertEqual([tb.env.log.clicks.length, tb.env.session.size], [0, 0], 'Auto-Next off: [clicks, session keys]');
+      // Stuck half way (a dialog blocks scrolling): that is not the end of the chapter
+      const stuck = atTheEnd(a, (env) => nextLink(env));
+      stuck.env.sandbox.pageYOffset = 2000;
+      stuck.env.sandbox.scrollBy = () => {};
+      assertEqual([playToEnd(stuck), stuck.countdown()], ['End', null], 'stuck: [label, countdown]');
+      // Scrolling to the bottom by hand while paused starts nothing
+      const manual = atTheEnd(a, (env) => nextLink(env));
+      scrollWindow(manual.env, 4000);
+      manual.env.frame();
+      scrollWindow(manual.env, 5000);
+      runFor(manual, 2000);
+      assertEqual([manual.countdown(), manual.env.log.clicks.length], [null, 0], 'manual scroll: [countdown, clicks]');
+      // A page that throws while being inspected falls back to End
+      const broken = atTheEnd(a, (env) => nextLink(env));
+      broken.env.document.querySelectorAll = () => { throw new Error('blocked (test)'); };
+      assertEqual(playToEnd(broken), 'End', 'broken page');
+    });
+    await check(`${a.name}: works at the end of a custom scroll container too`, () => {
+      let link = null;
+      const tb = openToolbar(a, { autoNext: true }, (env) => {
+        windowPage(env, { scrollHeight: 844 });
+        env.setUrl('/read/chapter-1');
+        scrollBox(env, 1500, 800).scrollTop = 600;
+        link = nextLink(env);
+      });
+      assertEqual(playToEnd(tb), 'Next in 5s', 'countdown');
+      tb.env.advance(5100);
+      assert(tb.env.log.clicks[0] === link, 'next link not clicked');
+    });
+  }
+
+  section('15. Runtime: v2.1.0 countdown toast and Auto-Resume');
+  for (const a of artifacts) {
+    await check(`${a.name}: the toast counts 5s -> 1s, then writes the flag and clicks the next link exactly once`, () => {
+      const tb = atTheEnd(a, (env) => nextLink(env));
+      const { env } = tb;
+      assertEqual(playToEnd(tb), 'Next in 5s', 'toast');
+      assert(tb.text() !== 'End', 'the End notice must not show together with the countdown');
+      env.advance(100);
+      for (const s of [5, 4, 3, 2, 1]) {
+        assertEqual([tb.countdown(), env.log.clicks.length, env.session.size], [`Next in ${s}s`, 0, 0], `with ${s} s left: [toast, clicks, session keys]`);
+        env.advance(1000);
+      }
+      assertEqual([tb.countdown(), env.log.clicks.length], [null, 1], 'at 0: [toast, clicks]');
+      const nav = env.log.navigations[0];
+      assertEqual(nav.url, 'https://example.test/read/chapter-2', 'navigation');
+      assert(nav.flag, 'the flag must be written before the click');
+      const flag = JSON.parse(nav.flag);
+      assertEqual([Object.keys(flag), flag.from], [['ts', 'from'], '/read/chapter-1'], 'flag [fields, page that was left] (nothing else)');
+      assert(Math.abs(flag.ts - env.dateNow()) < 200, `flag timestamp ${flag.ts} is not the current time ${env.dateNow()}`);
+      assertEqual([[...env.session.keys()], tb.writes()], [[RESUME_KEY], 0], '[session keys, localStorage writes]');
+      env.advance(20000);
+      assertEqual([env.log.clicks.length, env.log.navigations.length, env.log.warnings], [1, 1, []], '[clicks, navigations, warnings] later');
+    });
+
+    await check(`${a.name}: "Now" moves on at once and "\u2715" cancels, by finger, mouse and Apple Pencil, without double firing`, () => {
+      for (const kind of POINTERS) {
+        let tb = atTheEnd(a, (env) => nextLink(env));
+        playToEnd(tb);
+        tb.env.advance(1500);
+        tap(tb, tb.now, kind);
+        assertEqual([tb.countdown(), tb.env.log.clicks.length, !!flagOf(tb.env)], [null, 1, true], `${kind.name}, Now: [toast, clicks, flag]`);
+        tap(tb, tb.now, kind, 40); // a quick second tap while the toast fades out
+        tb.env.advance(6000);
+        assertEqual([tb.env.log.clicks.length, !!flagOf(tb.env)], [1, true], `${kind.name}, Now twice: [clicks, flag]`);
+
+        tb = atTheEnd(a, (env) => nextLink(env));
+        playToEnd(tb);
+        tb.env.advance(4900);
+        const p = press(tb, tb.cancel, kind.type); // pressing it stops the clock, even just before 0
+        tb.env.advance(300);
+        assertEqual([tb.countdown(), tb.env.log.clicks.length], [null, 0], `${kind.name}, cancel pressed: [toast, clicks]`);
+        p.release();
+        if (kind.click) p.click();
+        tb.env.advance(9000);
+        assertEqual([tb.countdown(), tb.env.log.clicks.length, tb.env.session.size, tb.playing()], [null, 0, 0, false], `${kind.name}, cancel: [toast, clicks, session keys, playing]`);
+      }
+      const tb = atTheEnd(a, (env) => nextLink(env));
+      playToEnd(tb);
+      click(tb.env, 'Cancel'); // VoiceOver
+      assertEqual(tb.countdown(), null, 'click only: cancel');
+      playToEnd(tb);
+      click(tb.env, TITLE);
+      assertEqual(tb.env.log.clicks.length, 1, 'click only: Now');
+    });
+
+    await check(`${a.name}: touching the page or the toast, any toolbar control, scrolling up, leaving or playing cancels the countdown`, () => {
+      const ways = {
+        'page touch': (tb) => touchPage(tb),
+        'page mouse click': (tb) => tb.fire(tb.env.document.body, 'pointerdown', { pointerType: 'mouse' }),
+        'toast text': (tb) => tap(tb, tb.toast.childNodes[0], POINTERS[0]),
+        'speed +': (tb) => tap(tb, tb.plus, POINTERS[0]),
+        'speed preset (VoiceOver)': (tb) => click(tb.env, 'Fast (2.0x)'),
+        More: (tb) => tap(tb, tb.more, POINTERS[0]),
+        'Auto-Next switch': (tb) => tap(tb, tb.autoNext, POINTERS[0]),
+        Collapse: (tb) => tap(tb, findButton(tb.env, 'Collapse'), POINTERS[0]),
+        'speed label': (tb) => tap(tb, tb.label, POINTERS[0]),
+        grip: (tb) => tap(tb, tb.grip, POINTERS[0]),
+        'pencil on the bar': (tb) => tap(tb, tb.bar, POINTERS[3]),
+        'scroll up 60 px': (tb) => { scrollWindow(tb.env, 4940); tb.env.frame(); },
+        'page hidden': (tb) => { tb.env.document.hidden = true; tb.fire(tb.env.document, 'visibilitychange', { bubbles: false }); },
+        pagehide: (tb) => tb.fire(tb.env.windowTarget, 'pagehide', { bubbles: false }),
+        'navigation elsewhere': (tb) => tb.env.sandbox.history.pushState(null, '', '/other')
+      };
+      for (const [how, act] of Object.entries(ways)) {
+        const tb = atTheEnd(a, (env) => nextLink(env));
+        playToEnd(tb);
+        tb.env.advance(2500);
+        assert(tb.countdown(), `${how}: no countdown`);
+        act(tb);
+        assertEqual(tb.countdown(), null, `${how}: toast`);
+        runFor(tb, 8000);
+        assertEqual([tb.env.log.clicks.length, tb.env.log.navigations, tb.env.session.size, tb.playing()], [0, [], 0, false], `${how}: [clicks, navigations, session keys, playing]`);
+        assertEqual(tb.env.log.warnings, [], `${how}: warnings`);
+      }
+      // Playing again closes the toast; a tiny upward jitter does not
+      const tb = atTheEnd(a, (env) => nextLink(env));
+      playToEnd(tb);
+      tb.inst.toggle();
+      assertEqual([tb.playing(), tb.countdown()], [true, null], 'play: [playing, toast]');
+      playToEnd(tb);
+      scrollWindow(tb.env, 4980);
+      tb.env.frame();
+      assertEqual(tb.countdown(), 'Next in 5s', 'toast after a 20 px jitter');
+    });
+
+    await check(`${a.name}: a page that changes during the countdown is looked at again (late images, a removed or disabled link)`, () => {
+      // Lazy-loaded images make the page longer: this was not the end, so keep reading
+      let tb = atTheEnd(a, (env) => nextLink(env));
+      playToEnd(tb);
+      tb.env.advance(1500);
+      tb.env.document.documentElement.scrollHeight += 3000;
+      tb.env.advance(1000);
+      assertEqual([tb.countdown(), tb.playing(), tb.env.log.clicks.length], [null, true, 0], 'page grew: [toast, playing, clicks]');
+      tb.inst.toggle();
+      // The link was disabled meanwhile: End, no click
+      let link = null;
+      tb = atTheEnd(a, (env) => { link = nextLink(env); });
+      playToEnd(tb);
+      link.setAttribute('aria-disabled', 'true');
+      tb.env.advance(5100);
+      assertEqual([tb.text(), tb.env.log.clicks.length, tb.env.session.size], ['End', 0, 0], 'disabled: [label, clicks, session keys]');
+      // A re-rendered link: the new element is clicked
+      tb = atTheEnd(a, (env) => { link = nextLink(env); });
+      playToEnd(tb);
+      link.remove();
+      const fresh = nextLink(tb.env);
+      tb.env.advance(5100);
+      assert(tb.env.log.clicks.length === 1 && tb.env.log.clicks[0] === fresh, 're-rendered: stale element clicked');
+    });
+
+    await check(`${a.name}: the toast sits at the bottom, or in the next free spot when the toolbar is there, and always on screen`, () => {
+      const place = (bar, size = [198, 44], screen = [390, 844]) => {
+        const tb = atTheEnd(a, (env) => {
+          nextLink(env);
+          Object.assign(env.sandbox, { innerWidth: screen[0], innerHeight: screen[1], pageYOffset: 5844 - screen[1] });
+        });
+        tb.wrap._rect = bar;
+        tb.toast._rect = at(0, 0, ...size);
+        playToEnd(tb);
+        assert(tb.countdown(), 'no countdown');
+        return at(...px(tb.toast), ...size);
+      };
+      assertEqual([place(at(8, 8, 374, 50)).left, place(at(8, 8, 374, 50)).top], [96, 772], 'toolbar at the top');
+      const top = place(at(8, 766, 374, 50));
+      assertEqual([top.left, top.top], [96, 16], 'toolbar at the bottom');
+      const tall = at(158, 8, 73, 828);
+      const beside = place(tall, [140, 44]);
+      assertEqual([beside.left, beside.top, overlaps(beside, tall)], [8, 772, false], 'toolbar down the middle');
+      const small = place(at(4, 4, 232, 142), [198, 44], [240, 150]);
+      assert(small.left >= 8 && small.right <= 232 && small.top >= 8 && small.bottom <= 142, `tiny screen: off screen (${small.left},${small.top})`);
+      // Collapsed toolbar: same countdown
+      const tb = atTheEnd(a, (env) => nextLink(env), { collapsed: true });
+      assertEqual(playToEnd(tb), 'Next in 5s', 'collapsed toolbar');
+      assertNoBadValues(tb.env);
+    });
+  }
+
+  // ---- Auto-Resume across page loads ----
+  const armed = (env) => env.session.set(RESUME_KEY, JSON.stringify({ ts: env.dateNow() }));
+  for (const a of artifacts) {
+    // A page opened with the given raw flag already in sessionStorage
+    const openWith = (flag, setup, settings) => openToolbar(a, settings, (env) => {
+      windowPage(env);
+      env.setUrl('/read/chapter-2');
+      if (flag !== undefined) env.session.set(RESUME_KEY, typeof flag === 'function' ? flag(env) : flag);
+      if (setup) setup(env);
+    });
+    const fresh = (env) => JSON.stringify({ ts: env.dateNow() });
+
+    await check(`${a.name}: a valid flag is removed at once and starts smooth scrolling after about 1 second`, () => {
+      const tb = openWith(fresh);
+      const { env } = tb;
+      assertEqual([env.session.size, tb.playing()], [0, false], '[session keys, playing] right after opening');
+      env.advance(900);
+      env.frame();
+      assertEqual([tb.playing(), env.sandbox.pageYOffset], [false, 0], '[playing, scroll] during the settle delay');
+      for (let i = 0; i < 12 && !tb.playing(); i++) env.frame();
+      assert(tb.playing(), 'did not resume about 1 s after opening');
+      // Eases in like Play does: the first frames are slower than the later ones
+      const travel = (frames) => {
+        const y = env.sandbox.pageYOffset;
+        for (let i = 0; i < frames; i++) env.frame();
+        return env.sandbox.pageYOffset - y;
+      };
+      const first = travel(8);
+      travel(60);
+      const later = travel(8);
+      assert(first > 0 && later > first * 1.3, `no ease-in: ${first} px, then ${later} px`);
+      assert(tb.playing(), 'stopped again');
+      assertEqual([tb.writes(), env.log.warnings], [0, []], '[localStorage writes, warnings]');
+      // Used up: opening the next page (or refreshing) does not start again
+      const again = nextPage(env, a, { later: 1000 });
+      assertEqual(runFor(again, 3000), null, 'resumed twice from one flag');
+    });
+
+    await check(`${a.name}: no flag, an expired flag, or an invalid one never starts scrolling and is cleaned up`, () => {
+      const cases = [
+        ['no flag', undefined],
+        ['15.1 s old', (env) => JSON.stringify({ ts: env.dateNow() - 15100 })],
+        ['an hour old', (env) => JSON.stringify({ ts: env.dateNow() - 3600000 })],
+        ['from the future', (env) => JSON.stringify({ ts: env.dateNow() + 60000 })],
+        ['no timestamp', '{}'], ['string timestamp', (env) => JSON.stringify({ ts: String(env.dateNow()) })],
+        ['null', 'null'], ['number', '5'], ['empty', ''], ['invalid JSON', '{oops']
+      ];
+      for (const [name, flag] of cases) {
+        const tb = openWith(flag);
+        assertEqual(tb.env.session.size, 0, `${name}: flag left behind`);
+        assertEqual(runFor(tb, 3000), null, `${name}: started scrolling`);
+        assertEqual([tb.env.sandbox.pageYOffset, tb.env.log.warnings], [0, []], `${name}: [scroll, warnings]`);
+      }
+      const almost = openWith((env) => JSON.stringify({ ts: env.dateNow() - 14500 }));
+      assert(runFor(almost, 1500) !== null, '14.5 s old: still valid, but did not resume');
+    });
+
+    await check(`${a.name}: a touch, a toolbar press, Play, the wheel or a hidden page during the settle delay cancels Auto-Resume`, () => {
+      const ways = {
+        'page touch': (tb) => { touchPage(tb); touchPage(tb, 'touchend'); },
+        'a touch that began before the toolbar opened': (tb) => { touchPage(tb, 'touchmove'); touchPage(tb, 'touchend'); },
+        'page mouse press': (tb) => tb.fire(tb.env.document.body, 'pointerdown', { pointerType: 'mouse' }),
+        wheel: (tb) => tb.fire(tb.env.windowTarget, 'wheel', { bubbles: false }),
+        'toolbar button': (tb) => tap(tb, tb.plus, POINTERS[0]),
+        'toolbar button (VoiceOver)': (tb) => click(tb.env, 'More settings'),
+        'pencil on the grip': (tb) => tap(tb, tb.grip, POINTERS[3]),
+        'Play, then Pause': (tb) => { tb.inst.toggle(); tb.inst.toggle(); },
+        'page hidden': (tb) => {
+          tb.env.document.hidden = true;
+          tb.fire(tb.env.document, 'visibilitychange', { bubbles: false });
+          tb.env.document.hidden = false;
+          tb.fire(tb.env.document, 'visibilitychange', { bubbles: false });
+        }
+      };
+      for (const [how, act] of Object.entries(ways)) {
+        const tb = openWith(fresh);
+        tb.env.advance(500);
+        act(tb);
+        assertEqual([runFor(tb, 12000), tb.env.session.size], [null, 0], `${how}: [started after, session keys]`);
+      }
+    });
+
+    await check(`${a.name}: a page that is still loading is waited for; a page too short to scroll is not skipped`, () => {
+      let tb = openWith(fresh, (env) => windowPage(env, { scrollHeight: 844 }));
+      assertEqual(runFor(tb, 4000), null, 'started before there was anything to scroll');
+      tb.env.document.documentElement.scrollHeight = 5844; // the images arrive after 4 s
+      const started = runFor(tb, 1000);
+      assert(started !== null && started <= 600, `started ${started} ms after the content arrived`);
+      runFor(tb, 500);
+      assert(tb.env.sandbox.pageYOffset > 0, 'not scrolling');
+      // Never gets longer: a normal End, and Auto-Next must not run through short or empty pages
+      tb = openWith(fresh, (env) => {
+        windowPage(env, { scrollHeight: 844 });
+        addTo(env, 'a', { href: '/read/chapter-3' }, 'Next Chapter');
+      }, { autoNext: true });
+      assert(runFor(tb, 9800) !== null, 'gave up without trying');
+      assertEqual([tb.playing(), tb.text(), tb.countdown()], [false, 'End', null], 'short page: [playing, label, countdown]');
+      tb.env.advance(7000);
+      assertEqual(tb.env.log.clicks.length, 0, 'short page: clicks');
+      // Asking for it with Play works
+      assertEqual(playToEnd(tb), 'Next in 5s', 'short page, Play pressed');
+    });
+
+    await check(`${a.name}: blocked storage: Auto-Next still navigates, nothing resumes and nothing breaks`, () => {
+      for (const storage of ['getItemThrows', 'accessThrows', 'absent']) {
+        if (a.mode === 'auto') continue; // the userscript never opens without localStorage
+        const env = createEnv({ storage, url: '/read/chapter-1' });
+        windowPage(env, { top: 5000 });
+        const link = nextLink(env);
+        runIn(env, a.code, a.name);
+        click(env, 'Auto-Next'); // in memory only
+        env.instance().toggle();
+        for (let i = 0; i < 60; i++) env.frame();
+        env.advance(5100);
+        assert(env.log.clicks[0] === link, `${storage}: next link not clicked`);
+        env.sandbox.history.pushState(null, '', '/read/chapter-2');
+        env.advance(3000);
+        assertEqual(env.log.warnings, [], `${storage}: warnings`);
+      }
+    });
+
+    // ---- Auto-Resume within a single-page app ----
+    await check(`${a.name}: SPA: after an automatic transition the next chapter resumes by itself, again and again`, () => {
+      for (const how of ['pushState in the click', 'pushState 800 ms later', 'page world (unseen by the history hooks)', '<button>', 'Now']) {
+        let chapter = 1;
+        const tb = openToolbar(a, { autoNext: true, speed: 10 }, (env) => {
+          windowPage(env, { top: 4500 });
+          env.setUrl('/read/chapter-1');
+          const go = () => {
+            chapter++;
+            const url = `/read/chapter-${chapter}`;
+            node.setAttribute('href', `/read/chapter-${chapter + 1}`);
+            if (how.startsWith('page world')) env.setUrl(url);
+            else env.sandbox.history.pushState(null, '', url);
+            env.sandbox.pageYOffset = 0;
+          };
+          const node = addTo(env, how === '<button>' ? 'button' : 'a', { href: '/read/chapter-2' }, 'Next Chapter',
+            { action: () => (how === 'pushState 800 ms later' ? env.sandbox.setTimeout(go, 800) : go()) });
+        });
+        const { env } = tb;
+        for (let n = 1; n <= 3; n++) {
+          assertEqual(playToEnd(tb), 'Next in 5s', `${how}: chapter ${n} countdown`);
+          if (how === 'Now') tap(tb, tb.now, POINTERS[n % POINTERS.length]);
+          else env.advance(5050);
+          assertEqual(env.log.clicks.length, n, `${how}: clicks after chapter ${n}`);
+          const started = runFor(tb, 2600);
+          assertEqual([chapter, env.sandbox.location.pathname], [n + 1, `/read/chapter-${n + 1}`], `${how}: chapter`);
+          assert(started !== null && started >= 900, `${how}: chapter ${n + 1} resumed after ${started} ms`);
+          assertEqual(env.session.size, 0, `${how}: flag left behind`);
+          assert(env.sandbox.pageYOffset > 0, `${how}: chapter ${n + 1} is not scrolling`);
+        }
+        assertEqual([tb.writes(), env.log.warnings], [0, []], `${how}: [writes, warnings]`);
+        tb.inst.destroy();
+        assertEqual([env.timers.size, env.rafs.size, env.activeListeners()], [0, 0, 0], `${how}: [timers, frames, listeners] after destroy`);
+      }
+    });
+
+    await check(`${a.name}: SPA: own navigation, Back, a touch while waiting, or a link that leads nowhere never resumes`, () => {
+      const start = () => {
+        const tb = atTheEnd(a, (env) => addTo(env, 'button', {}, 'Next Chapter'));
+        playToEnd(tb);
+        tb.env.advance(5050);
+        assertEqual([tb.env.log.clicks.length, tb.env.session.size], [1, 1], '[clicks, session keys] after the countdown');
+        return tb;
+      };
+      const arrive = (tb, url = '/read/chapter-2') => {
+        tb.env.sandbox.pageYOffset = 0;
+        tb.env.sandbox.history.pushState(null, '', url);
+      };
+      // The user opens another chapter without Auto-Next
+      let tb = atTheEnd(a);
+      arrive(tb);
+      assertEqual(runFor(tb, 3000), null, 'own navigation');
+      // Touching the page (or toolbar) while the next chapter loads takes over
+      for (const [how, act] of [['touch', (t) => touchPage(t)], ['toolbar', (t) => tap(t, t.minus, POINTERS[0])], ['close', (t) => t.inst.destroy()]]) {
+        tb = start();
+        act(tb);
+        assertEqual(tb.env.session.size, 0, `${how} while loading: flag left behind`);
+        if (how !== 'close') {
+          touchPage(tb, 'touchend');
+          arrive(tb);
+          assertEqual(runFor(tb, 3000), null, `${how} while loading`);
+        }
+      }
+      // Back to an earlier chapter while the next one loads (the page is at its top, so it could scroll)
+      tb = start();
+      tb.env.sandbox.pageYOffset = 0;
+      tb.env.popTo('/read/chapter-0');
+      assertEqual([runFor(tb, 12000), tb.env.session.size], [null, 0], 'Back while loading: [started after, session keys]');
+      // ...or during the settle delay, to the chapter that was left or one before it
+      for (const url of ['/read/chapter-1', '/read/chapter-0']) {
+        tb = start();
+        arrive(tb);
+        tb.env.advance(400);
+        tb.env.popTo(url);
+        assertEqual(runFor(tb, 12000), null, `Back to ${url} during the settle delay`);
+      }
+      // The site redirects right after the transition: resume once the final address has settled
+      tb = start();
+      arrive(tb);
+      tb.env.advance(600);
+      tb.env.sandbox.history.replaceState(null, '', '/read/chapter-2/part-1');
+      const started = runFor(tb, 2000);
+      assert(started !== null && started >= 900, `redirect: resumed after ${started} ms`);
+      // ...but not when the redirect leads back to the same chapter (it was the last one)
+      tb = start();
+      arrive(tb);
+      tb.env.advance(300);
+      tb.env.sandbox.history.replaceState(null, '', '/read/chapter-1/');
+      assertEqual(runFor(tb, 12000), null, 'redirected back to the same chapter');
+      // Nothing happens after the click: the flag expires here and is removed
+      tb = start();
+      tb.env.advance(14000);
+      assertEqual(tb.env.session.size, 1, 'flag removed too early');
+      tb.env.advance(1500);
+      assertEqual([tb.env.session.size, tb.playing()], [0, false], 'dead link: [session keys, playing] after 15 s');
+      arrive(tb);
+      assertEqual(runFor(tb, 3000), null, 'dead link, own navigation later');
+    });
+
+    await check(`${a.name}: SPA: while the old chapter is still on screen nothing is skipped, then the new one resumes`, () => {
+      const tb = atTheEnd(a, (env) => addTo(env, 'button', {}, 'Next Chapter'));
+      const { env } = tb;
+      playToEnd(tb);
+      env.advance(5050);
+      env.sandbox.history.pushState(null, '', '/read/chapter-2'); // the page swaps its content only 3 s later
+      assertEqual(runFor(tb, 3000), null, 'started on the old chapter');
+      env.sandbox.pageYOffset = 0;
+      scrollWindow(env);
+      assert(runFor(tb, 1000) !== null, 'did not resume on the new chapter');
+      assertEqual([env.log.clicks.length, tb.countdown()], [1, null], '[clicks, countdown]');
+    });
+
+    await check(`${a.name}: Safari refusing Wake Lock on a resumed page is harmless; the next touch asks again`, async () => {
+      const tb = openWith(fresh);
+      let allowed = false;
+      let requests = 0;
+      tb.env.sandbox.navigator.wakeLock = {
+        request() {
+          requests++;
+          return allowed ? Promise.resolve({ release: () => Promise.resolve(), addEventListener() {} }) : Promise.reject(new Error('NotAllowedError (test)'));
+        }
+      };
+      runFor(tb, 1300);
+      await flush();
+      assert(tb.playing() && requests === 1, `not playing with one request (${requests})`);
+      allowed = true;
+      for (let i = 0; i < 2; i++) {
+        touchPage(tb);
+        touchPage(tb, 'touchend');
+        await flush();
+        tb.env.advance(400); // not a double tap
+      }
+      assertEqual([requests, tb.playing(), tb.env.log.warnings], [2, true, []], '[requests, playing, warnings]');
+      tb.inst.toggle();
+    });
+  }
+
+  await check(`${USERSCRIPT_FILE}: full-page chain: chapter 1 -> 2 -> last chapter, resuming on each page and stopping at the end`, () => {
+    const a = userscriptArtifact;
+    const tb = atTheEnd(a, (env) => nextLink(env));
+    playToEnd(tb);
+    tb.env.advance(5050);
+    // Leaving the page hides it: that must not take the flag away
+    tb.fire(tb.env.windowTarget, 'pagehide', { bubbles: false });
+    tb.env.document.hidden = true;
+    tb.fire(tb.env.document, 'visibilitychange', { bubbles: false });
+    assert(flagOf(tb.env), 'flag lost while leaving the page');
+
+    const two = nextPage(tb.env, a, { later: 1200, build: (env) => addTo(env, 'a', { href: '/read/chapter-3', class: 'btn next_page' }, 'Next') });
+    assertEqual([two.env.session.size, two.playing()], [0, false], 'chapter 2: [session keys, playing] on load');
+    const started = runFor(two, 1500);
+    assert(started >= 950 && started <= 1200, `chapter 2 resumed after ${started} ms`);
+    two.env.sandbox.pageYOffset = 4950;
+    for (let i = 0; i < 200 && two.playing(); i++) two.env.frame();
+    two.env.advance(5100);
+    assertEqual(two.env.log.navigations.map((n) => n.url), ['https://example.test/read/chapter-3'], 'chapter 2 navigations');
+
+    // The last chapter's Next link points to itself
+    const three = nextPage(two.env, a, { url: '/read/chapter-3', build: (env) => addTo(env, 'a', { href: '/read/chapter-3/', class: 'btn next_page' }, 'Next') });
+    assert(runFor(three, 1500) !== null, 'last chapter did not resume');
+    three.env.sandbox.pageYOffset = 4950;
+    for (let i = 0; i < 200 && three.playing(); i++) three.env.frame();
+    three.env.advance(8000);
+    assertEqual([three.playing(), three.env.log.clicks.length, three.env.session.size], [false, 0, 0], 'last chapter: [playing, clicks, session keys]');
+    // Refresh and Back later: paused
+    for (const url of ['/read/chapter-3', '/read/chapter-2']) {
+      assertEqual(runFor(nextPage(three.env, a, { url, later: 3000 }), 3000), null, `reopening ${url}`);
+    }
+  });
+  await check(`${USERSCRIPT_FILE}: no reload loop when a last-chapter button or a redirect reloads the same page, or on Back / refresh before the next page opened`, () => {
+    for (const url of ['/read/chapter-1', '/read/chapter-1/', '/read/chapter-1?retry=1']) {
+      const tb = atTheEnd(userscriptArtifact, (env) => addTo(env, 'button', {}, 'Next Chapter'));
+      playToEnd(tb);
+      tb.env.advance(5050);
+      assert(flagOf(tb.env), 'no flag written');
+      const again = nextPage(tb.env, userscriptArtifact, { url, build: (env) => addTo(env, 'button', {}, 'Next Chapter') });
+      assertEqual([runFor(again, 12000), again.env.session.size, again.env.log.clicks.length], [null, 0, 0], `${url}: [started after, session keys, clicks]`);
+    }
+  });
+  await check(`${USERSCRIPT_FILE}: Silent Start still applies to a resumed page (dimmed, collapsed), and nothing is saved`, () => {
+    const stored = JSON.stringify(Object.assign(JSON.parse(pinnedFresh), { autoNext: true }));
+    const tb = openStored(userscriptArtifact, stored, (env) => { windowPage(env); armed(env); });
+    assert(runFor(tb, 1500) !== null, 'did not resume');
+    assertEqual([tb.wrap.classList.contains('collapsed'), tb.wrap.classList.contains('dim'), tb.writes()], [true, true, 0], '[collapsed, dim, writes]');
+  });
+  await check(`${USERSCRIPT_FILE}: on a site without Auto-Open it does not even look at sessionStorage`, () => {
+    for (const stored of [undefined, JSON.stringify(Object.assign({}, v200, { autoOpen: false, autoNext: true }))]) {
+      const env = createEnv({ stored });
+      armed(env);
+      runIn(env, userscript, USERSCRIPT_FILE);
+      assertEqual([env.log.sessionAccess, env.log.documentAccess, env.session.size, !!env.host()], [0, 0, 1, false], '[sessionStorage accesses, document accesses, session keys, toolbar]');
+    }
+  });
+
+  section(`16. v${RELEASE_VERSION} release readiness`);
   await check(`package.json, package-lock.json and @version are all ${RELEASE_VERSION}`, () => {
     const lock = JSON.parse(read('package-lock.json'));
     const metaVersion = (/^\/\/ @version\s+(\S+)$/m.exec(userscript) || [])[1];
@@ -2420,11 +3435,15 @@ async function main() {
       const urls = [...new Set(code.match(/\b(?:https?|wss?):\/\/[^\s'"`)\\]+/g) || [])];
       assertEqual(urls, ['http://www.w3.org/2000/svg'], 'URLs in code (only the SVG namespace is allowed)');
     });
-    await check(`${a.name}: settings are stored in localStorage only (no cookies, sessionStorage or IndexedDB)`, async () => {
+    await check(`${a.name}: settings are stored in localStorage only; sessionStorage holds nothing but the Auto-Resume flag (no cookies or IndexedDB)`, async () => {
       const code = (await minify(a.code, { compress: false, mangle: false, format: { comments: false } })).code;
-      const other = /\b(cookie|sessionStorage|indexedDB|caches)\b/.exec(code);
+      const other = /\b(cookie|cookieStore|indexedDB|caches)\b/.exec(code);
       assert(!other, `found ${other && other[0]}`);
       assert(code.includes('localStorage'), 'localStorage not used');
+      const uses = [...code.matchAll(/\bsessionStorage\b\.?(\w*)/g)].map((m) => m[1]);
+      assertEqual([...new Set(uses)].sort(), ['getItem', 'removeItem', 'setItem'], 'sessionStorage members used');
+      const keys = [...new Set(code.match(/mwAutoScroll\.\w+/g))].sort();
+      assertEqual(keys, [RESUME_KEY, STORAGE_KEY], 'storage keys in the code');
     });
   }
   const readme = read('README.md');
@@ -2452,6 +3471,42 @@ async function main() {
     }
     const broken = links.filter((file) => !existsSync(join(ROOT, file)));
     assert(!broken.length, `broken links: ${broken.join(', ')}`);
+  });
+  await check('README.md in-page links (#...) point at existing headings', () => {
+    // GitHub's rule: lower case, punctuation removed, spaces -> "-"
+    const slug = (heading) => heading.trim().toLowerCase().replace(/[^\p{L}\p{N} _-]/gu, '').replace(/ /g, '-');
+    const headings = new Set([...readme.matchAll(/^#{1,6} (.+)$/gm)].map((m) => slug(m[1])));
+    const anchors = [...new Set([...readme.matchAll(/\]\(#([^)\s]+)\)/g)].map((m) => m[1]))];
+    assert(anchors.length > 0, 'no in-page links found');
+    const broken = anchors.filter((anchor) => !headings.has(anchor));
+    assert(!broken.length, `broken in-page links: ${broken.map((a) => `#${a}`).join(', ')}`);
+  });
+  await check('README.md describes the More button, its three switches, Auto-Next, Auto-Resume and the two kinds of sites', () => {
+    const required = ['`⋯`', '**Auto-Open**', '**Auto-Next**', '**Vertical Layout**', '**Auto-Resume:**', '`Next in 5s`', '`Now`', 'Userscript (with Auto-Open)', 'Shortcut / Bookmarklet', 'full reload', 'SPA'];
+    const missing = required.filter((text) => !readme.includes(text));
+    assert(!missing.length, `missing: ${missing.join(', ')}`);
+    // Instructions must not send people to the buttons that v2.1.0 removed
+    const stale = readme.match(/[Tt]ap (?:the )?\*\*(?:Pin|Layout)\*\*.*/g);
+    assert(!stale, `still mentions a removed button: ${stale && stale[0]}`);
+  });
+  await check('PRIVACY.md documents every stored field, both storage keys and the 15-second lifetime of the flag', () => {
+    const privacy = read('PRIVACY.md');
+    // The fields come from what the script really writes, not from a list kept here
+    const tb = openStored(manualArtifacts[0], undefined);
+    tap(tb, tb.autoNext, POINTERS[0]);
+    const fields = Object.keys(tb.env.saved());
+    const required = [`version ${RELEASE_VERSION}`, ...fields.map((f) => `\`${f}\``), `\`${STORAGE_KEY}\``, `\`${RESUME_KEY}\``, '`sessionStorage`', '`ts`', '`from`', '15 seconds', 'never leaves the browser'];
+    const missing = required.filter((text) => !privacy.includes(text));
+    assert(fields.includes('autoNext'), `record without autoNext: ${fields}`);
+    assert(!missing.length, `missing: ${missing.join(', ')}`);
+  });
+  await check(`CHANGELOG.md has a dated ${RELEASE_VERSION} entry on top with Added and Changed, and a link for it`, () => {
+    const changelog = read('CHANGELOG.md');
+    const entries = changelog.split(/^## (?=\[)/m).slice(1);
+    const latest = entries[0] || '';
+    assert(new RegExp(`^\\[${RELEASE_VERSION.replace(/\./g, '\\.')}\\] - \\d{4}-\\d{2}-\\d{2}\\n`).test(latest), `the first entry is ${JSON.stringify(latest.split('\n')[0])}`);
+    for (const heading of ['### Added', '### Changed']) assert(latest.includes(`\n${heading}\n`), `${heading} is missing`);
+    assert(changelog.includes(`\n[${RELEASE_VERSION}]: https://github.com/`), 'no link reference for the version');
   });
 
   console.log(`\n${failures ? 'FAILED' : 'OK'}: ${passes} passed, ${failures} failed`);

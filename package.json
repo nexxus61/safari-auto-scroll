@@ -1,6 +1,6 @@
 {
   "name": "safari-auto-scroll",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "description": "Floating frosted-glass auto-scroll toolbar for Safari on iOS & iPadOS.",
   "license": "MIT",
