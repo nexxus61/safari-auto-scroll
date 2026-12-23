@@ -1,23 +1,28 @@
 # Auto-Scroll for Safari
 
-[![Version v2.1.0](https://img.shields.io/badge/version-v2.1.0-0A84FF)](./CHANGELOG.md)
+[![Version v2.1.1](https://img.shields.io/badge/version-v2.1.1-0A84FF)](./CHANGELOG.md)
 [![iOS 16+ and iPadOS 16+](https://img.shields.io/badge/iOS%20%7C%20iPadOS-16%2B-000000?logo=apple)](#requirements)
 [![License: MIT](https://img.shields.io/badge/license-MIT-34C759)](./LICENSE)
 [![RoutineHub #27329](https://img.shields.io/badge/RoutineHub-%2327329-FF9F0A)](https://routinehub.co/shortcut/27329/)
 
 A floating, frosted-glass auto-scroll toolbar for **Safari on iOS & iPadOS**, built for vertical manhwa, webtoons, and long articles. The toolbar is 100% local JavaScript: no tracking, no analytics, and no network requests from the page. *(The optional Shortcut's weekly update check is the only network request. It is anonymous and is explained under [Privacy](#privacy).)*
 
-> **Current version: v2.1.0** (December 23, 2026) · [What's new](#whats-new-in-v210) · [Install](#installation) · [Controls](#controls--gestures) · [Privacy](#privacy) · [Changelog](./CHANGELOG.md)
+> **Current version: v2.1.1** (December 23, 2026) · [What's new](#whats-new-in-v211) · [Install](#installation) · [Controls](#controls--gestures) · [Privacy](#privacy) · [Changelog](./CHANGELOG.md)
 >
 > **Get the Shortcut on RoutineHub:** [Auto-Scroll #27329](https://routinehub.co/shortcut/27329/)
 
-## What's New in v2.1.0
+## What's New in v2.1.1
+
+- **New mini pill:** The collapsed toolbar is now a slim, vertical frosted-glass pill with two buttons. **Play / Pause** with the live progress ring is on top and works right there, without opening the toolbar. A compact **Expand** button is below. Drag the pill from anywhere to move it.
+- **Apple Pencil fix:** Apple Pencil taps on the collapsed toolbar no longer get lost while the page scrolls at **Fast `2.0x`** or more. The page now also stands still while you press a toolbar button.
+
+### Also new in v2.1
 
 - **Simpler toolbar with a `⋯` settings popover:** The **Pin** and **Layout** buttons are gone from the toolbar. One **`⋯`** button opens a frosted-glass card with three switches for the current site: **Auto-Open** (formerly Pin), **Auto-Next**, and **Vertical Layout**. A small blue dot on **`⋯`** shows that Auto-Open or Auto-Next is on.
 - **Auto-Next Chapter:** At the end of a chapter, the toolbar finds the site's own "next chapter" link and shows a 5-second countdown (**`Next in 5s`**). Tap **`Now`** to skip the wait, or **`✕`**, the page, or any toolbar button to cancel. Off by default.
 - **Auto-Resume:** After an automatic chapter change, scrolling continues by itself once the new page has settled (about 1 second).
 
-Your v2.0.0 settings carry over unchanged.
+Your settings from earlier versions carry over unchanged.
 
 See the full list in the [Changelog](./CHANGELOG.md).
 
@@ -41,11 +46,12 @@ See the full list in the [Changelog](./CHANGELOG.md).
 
 **Toolbar**
 
-- **Reading progress:** Live progress bar along the edge of the expanded toolbar and a progress ring around the collapsed button. It only updates when the page actually scrolls, so it uses no battery while idle, and lazy-loaded images don't make it jump.
+- **Reading progress:** Live progress bar along the edge of the expanded toolbar and a progress ring on the mini pill. It only updates when the page actually scrolls, so it uses no battery while idle, and lazy-loaded images don't make it jump.
 - **Settings popover (`⋯`):** Three switches for the current site: **Auto-Open**, **Auto-Next**, and **Vertical Layout**. It opens on whichever side of the toolbar has room, and closes when you tap outside it, tap **`⋯`** again, drag the toolbar, or collapse it.
 - **Adaptive layout:** Follows your screen orientation automatically. Use the **Vertical Layout** switch to choose a layout yourself.
-- **Touch & Apple Pencil:** Full touch, **Apple Pencil**, and **Apple Pencil Pro** support.
-- **Unobtrusive:** Draggable frosted-glass bar that collapses into a compact floating button and auto-dims to **25%** opacity after **3.5 seconds** of inactivity.
+- **Mini pill:** Collapse the toolbar into a slim, vertical pill (52 × 86 px) that hugs the edge of the screen. Its top half plays and pauses and shows the progress ring; its bottom half expands the toolbar again without changing playback.
+- **Touch & Apple Pencil:** Full touch, **Apple Pencil**, and **Apple Pencil Pro** support at every speed. Scrolling holds still while you press a button, so your target doesn't move.
+- **Unobtrusive:** The frosted-glass toolbar and the mini pill can be dragged anywhere and auto-dim to **25%** opacity after **3.5 seconds** of inactivity.
 - **Clean isolation:** The UI lives in a **Shadow DOM**, so it can't clash with the page's CSS, and the page's styles are restored when you close it.
 - **Per-site memory:** Speed, layout, position, collapsed state, Auto-Open, and Auto-Next are saved separately for each website.
 
@@ -53,7 +59,7 @@ See the full list in the [Changelog](./CHANGELOG.md).
 
 - **Auto-Open switch (`Auto On`):** Opens the toolbar automatically on future visits to that site.
 - **Long-press ✕ (`Auto Off`):** Turns Auto-Open off for the site and closes the toolbar.
-- **Silent Start:** On sites without Auto-Open, the userscript doesn't touch the page at all. Auto-opened toolbars start **paused**, except right after an automatic chapter change ([Auto-Resume](#auto-next--auto-resume)). On an Auto-Open site you haven't adjusted yet, the toolbar appears as a dimmed, collapsed button.
+- **Silent Start:** On sites without Auto-Open, the userscript doesn't touch the page at all. Auto-opened toolbars start **paused**, except right after an automatic chapter change ([Auto-Resume](#auto-next--auto-resume)). On an Auto-Open site you haven't adjusted yet, the toolbar appears as a dimmed mini pill.
 - **SPA tracking:** Detects `pathname` changes on single-page apps and resets reading progress between chapters. `#hash` and `?query` changes are ignored.
 
 **Auto-Next (all versions)**
@@ -94,7 +100,7 @@ Recommended for most users. Install it from **[RoutineHub #27329](https://routin
 
 *Tip: Add **Auto-Scroll** to your Share Sheet **Favorites** (**Edit Actions**) for faster access.*
 
-**Built-in weekly update check.** After the toolbar launches, the Shortcut checks whether 7 days have passed since its last check. It keeps the date of that check in `iCloud Drive/Shortcuts/AutoScroll-LastCheck.txt`. If 7+ days have passed, or the file doesn't exist yet, it saves today's date and sends one anonymous request to RoutineHub's public API. If a version other than `2.1.0` is available, you'll see the release notes and a 1-tap **Install Update** button. Nothing about you, your device, or the pages you read is sent. The Shortcuts app may ask you once to allow the connection to `routinehub.co`. Details are in [`PRIVACY.md`](./PRIVACY.md).
+**Built-in weekly update check.** After the toolbar launches, the Shortcut checks whether 7 days have passed since its last check. It keeps the date of that check in `iCloud Drive/Shortcuts/AutoScroll-LastCheck.txt`. If 7+ days have passed, or the file doesn't exist yet, it saves today's date and sends one anonymous request to RoutineHub's public API. If a version other than `2.1.1` is available, you'll see the release notes and a 1-tap **Install Update** button. Nothing about you, your device, or the pages you read is sent. The Shortcuts app may ask you once to allow the connection to `routinehub.co`. Details are in [`PRIVACY.md`](./PRIVACY.md).
 
 ### Option 2: 1-Tap Bookmarklet
 
@@ -129,7 +135,7 @@ Best for frequent readers. The toolbar opens by itself on the reading sites you 
 **Silent Start:**
 
 - **Sites without Auto-Open:** The userscript reads the saved setting for the site and exits right away, without adding any UI, listeners, or changes to the page.
-- **Sites with Auto-Open:** The toolbar starts **paused**, so it never scrolls until you press play. The only exception is a page that Auto-Next itself opened less than 15 seconds ago ([Auto-Resume](#auto-next--auto-resume)). If you haven't adjusted anything on that site yet, it appears as a dimmed, collapsed button. After that, it reopens exactly as you left it (expanded or collapsed, position, speed, layout).
+- **Sites with Auto-Open:** The toolbar starts **paused**, so it never scrolls until you press play. The only exception is a page that Auto-Next itself opened less than 15 seconds ago ([Auto-Resume](#auto-next--auto-resume)). If you haven't adjusted anything on that site yet, it appears as a dimmed mini pill. After that, it reopens exactly as you left it (expanded or collapsed, position, speed, layout).
 
 **SPA tracking:** Many reader sites switch chapters without reloading the page. The toolbar detects real page changes (`pathname`) and then pauses, finds the new scroll area, and resets reading progress. `#hash` and `?query` changes are ignored.
 
@@ -179,13 +185,15 @@ For a fully hands-free series on a normal site, install the [Userscript](#option
 | **`⋯` → Auto-Open** | Open the toolbar automatically on this site (`Auto On` / `Auto Off`; used by the Userscript). |
 | **`⋯` → Auto-Next** | Go to the next chapter at the end of the page (`Next On` / `Next Off`). |
 | **`⋯` → Vertical Layout** | Switch between the vertical and horizontal layouts. |
-| **Collapse** | Shrink the toolbar into a floating button with a progress ring; tap the button to expand. |
-| **Drag the toolbar's handle / the floating button** | Move the toolbar anywhere on screen. |
+| **Collapse** | Shrink the toolbar into the mini pill. |
+| **Mini pill: ▶ / ❚❚** (top) | Play or pause without opening the toolbar. The progress ring around it shows how far you have read. |
+| **Mini pill: expand** (bottom) | Open the full toolbar again. Scrolling continues or stays paused, as it was. |
+| **Drag the toolbar's handle / the mini pill** | Move it anywhere on screen. The mini pill can be dragged from either button. |
 | **✕ (tap)** | Close the toolbar on this page. |
 | **✕ (long-press, ~0.65 s)** | Turn Auto-Open off for this site (`Auto Off`) and close. |
 | **Countdown toast: `Now` / ✕** | Go to the next chapter at once / stay on this page. |
 
-The toolbar dims to 25% after 3.5 seconds of inactivity (not while the settings are open). Touch it to bring it back.
+The toolbar and the mini pill dim to 25% after 3.5 seconds of inactivity (not while the settings are open). Touch to bring them back; a tap on a dimmed button works right away.
 
 ---
 

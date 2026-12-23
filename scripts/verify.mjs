@@ -11,7 +11,7 @@
 //       userscript guards with zero DOM access, identical toolbar in all three files)
 //   6. Phase 2 speed controls, run against all three files: + / - tap and hold-to-repeat (touch,
 //      mouse, Apple Pencil), speed scrubbing on the speed label, toolbar dragging, destroy() mid-gesture
-//   7. Phase 3 reading progress, run against all three files: collapsed-button ring + toolbar bar in sync,
+//   7. Phase 3 reading progress, run against all three files: mini pill ring + toolbar bar in sync,
 //      window and container targets (listener moves on a target switch), non-scrollable / odd values,
 //      lazy-load easing (paused and playing), no idle animation frames, destroy() cleanup
 //   8. Phase 4, run against all three files: per-site Auto-Open switch ("Auto On" / "Auto Off" status),
@@ -20,9 +20,12 @@
 //   9. v2.1.0, run against all three files: simplified toolbar and settings popover (open / close / auto-close,
 //      indicator, positioning), autoNext persistence and v2.0.0 records, next-chapter detection and its safety
 //      guards, 5-second countdown toast, single-use Auto-Resume flag (page loads and SPA transitions)
-//  10. v2.1.0 release readiness: versions in sync, auto-update URLs point at the published raw file,
+//  10. v2.1.1, run against all three files: collapsed mini pill (Play / Pause and Expand, dragging, edges, dimming),
+//      scroll freeze while the UI is pressed, Apple Pencil taps at 2.0x-10.0x (jitter, lagging positions,
+//      pointercancel, no double firing), no redundant progress writes
+//  11. v2.1.1 release readiness: versions in sync, auto-update URLs point at the published raw file,
 //      no network APIs or remote URLs in the in-page JavaScript, settings stored in localStorage only
-//      (sessionStorage: the Auto-Resume flag), README / PRIVACY / CHANGELOG document v2.1.0, links resolve
+//      (sessionStorage: the Auto-Resume flag), README / PRIVACY / TERMS / CHANGELOG document v2.1.1, links resolve
 //
 // Usage: npm run verify   (Node built-ins + terser only)
 
@@ -37,7 +40,7 @@ const INSTANCE_KEY = '__mwAutoScrollInstance__';
 const HOST_TAG = 'mw-autoscroll-host';
 const BOOKMARKLET_PREFIX = 'javascript:';
 const RESUME_KEY = 'mwAutoScroll.resume';
-const RELEASE_VERSION = '2.1.0';
+const RELEASE_VERSION = '2.1.1';
 const USERSCRIPT_RAW_URL = 'https://raw.githubusercontent.com/nexxus61/safari-auto-scroll/main/auto-scroll.user.js';
 const ROUTINEHUB_URL = 'https://routinehub.co/shortcut/27329/';
 
@@ -197,7 +200,8 @@ class FakeElement extends FakeEventTarget {
     this.shadow = new FakeShadowRoot(this._env, this, init);
     return this.shadow;
   }
-  getBoundingClientRect() { return this._rect || { left: 0, top: 0, right: 120, bottom: 44, width: 120, height: 44, x: 0, y: 0 }; }
+  // `_rect` fixes one node's box; env.layout(node) can compute boxes from the start (see pillAt)
+  getBoundingClientRect() { return this._rect || (this._env.layout && this._env.layout(this)) || { left: 0, top: 0, right: 120, bottom: 44, width: 120, height: 44, x: 0, y: 0 }; }
   // Supports a single tag (`button`) or class (`.speed`) selector; anything else matches nothing
   closest(sel) {
     const m = /^(?:([a-z][a-z0-9-]*)|\.([\w-]+))$/.exec(sel);
@@ -217,8 +221,8 @@ class FakeElement extends FakeEventTarget {
     if (this._action) this._action();
     else if (this.localName === 'a' && !evt.defaultPrevented) this._env.navigate('click', this.getAttribute('href'));
   }
-  setPointerCapture() {}
-  releasePointerCapture() {}
+  setPointerCapture(id) { this._env.log.captures.push(['set', id, this]); }
+  releasePointerCapture(id) { this._env.log.captures.push(['release', id, this]); }
 }
 
 class FakeShadowRoot extends FakeElement {
@@ -306,7 +310,7 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
     rafs: new Map(), // Pending requestAnimationFrame callbacks; env.frame() runs them
     log: null
   };
-  env.log = { documentAccess: 0, listenersAdded: 0, mutations: 0, created: 0, shadowRoots: 0, dispatched: [], warnings: [], completionCalls: 0, storageWrites: 0, historyCalls: 0, sessionAccess: 0, clicks: [], navigations: [] };
+  env.log = { documentAccess: 0, listenersAdded: 0, mutations: 0, created: 0, shadowRoots: 0, dispatched: [], warnings: [], completionCalls: 0, storageWrites: 0, historyCalls: 0, sessionAccess: 0, clicks: [], navigations: [], captures: [] };
   env.document = new FakeDocument(env);
   env.log.mutations = 0; // <html><body> setup is not a mutation by the script under test
   if (stored !== undefined) env.store.set(STORAGE_KEY, stored);
@@ -589,12 +593,15 @@ function openStored(artifact, stored, setup, envOptions) {
     now: findButton(env, 'Now, go to the next chapter'),
     cancel: findButton(env, 'Cancel'),
     close: findButton(env, 'Close'),
-    fab: byClass('fab'),
+    mini: byClass('mini'),
+    miniPlay: byClass('mini-play'),
+    miniExpand: byClass('mini-expand'),
     popOpen: () => byClass('pop').classList.contains('on'),
     // The countdown text while the toast is up, otherwise null
     countdown: () => (byClass('toast').classList.contains('on') ? byClass('toast-text').textContent : null),
     text: () => byClass('speed').textContent,
     playing: () => byClass('wrap').classList.contains('is-playing'),
+    collapsed: () => byClass('wrap').classList.contains('collapsed'),
     speed: () => inst.getSettings().speed,
     pos: () => [inst.getSettings().x, inst.getSettings().y],
     writes: () => env.log.storageWrites,
@@ -680,25 +687,31 @@ function scrollElement(env, node, top) {
 const scrollListeners = (node) => node._listeners.filter((l) => l.type === 'scroll');
 const ratio = (top, max) => Math.round((top / max) * 1000) / 1000;
 
-// Reads the displayed progress from the DOM: the toolbar bar (--p) and the collapsed button's ring
-// (stroke-dashoffset). Both are always written, so they must agree whichever one is visible.
+// Reads the progress shown on screen from the DOM: the toolbar bar (--p) or, while collapsed, the mini pill's ring
+// (stroke-dashoffset). Only the visible one is written, so it must be up to date right after a switch.
 function progressOf(env) {
   const host = env.host();
   assert(host && host.shadow, 'toolbar not found');
   const nodes = descendants(host.shadow);
-  const bar = nodes.find((n) => n.classList.contains('prog'));
-  const arc = nodes.find((n) => n.classList.contains('ra'));
-  assert(bar && arc, 'progress bar / ring not found');
-  const p = bar.style.getPropertyValue('--p');
-  const offset = arc.style.getPropertyValue('stroke-dashoffset');
-  const length = parseFloat(arc.getAttribute('stroke-dasharray'));
+  const byClass = (c) => nodes.find((n) => n.classList.contains(c));
+  assert(byClass('prog') && byClass('ra'), 'progress bar / ring not found');
+  if (byClass('wrap').classList.contains('collapsed')) {
+    const arc = byClass('ra');
+    const offset = arc.style.getPropertyValue('stroke-dashoffset');
+    const length = parseFloat(arc.getAttribute('stroke-dasharray'));
+    assert(/^\d+\.\d\dpx$/.test(offset), `bad stroke-dashoffset ${JSON.stringify(offset)}`);
+    assert(length > 0 && isFinite(length), `bad stroke-dasharray ${arc.getAttribute('stroke-dasharray')}`);
+    return 1 - parseFloat(offset) / length;
+  }
+  const p = byClass('prog').style.getPropertyValue('--p');
   assert(/^(0|1|0\.\d{1,3})$/.test(p), `bad --p value ${JSON.stringify(p)}`);
-  assert(/^\d+\.\d\dpx$/.test(offset), `bad stroke-dashoffset ${JSON.stringify(offset)}`);
-  assert(length > 0 && isFinite(length), `bad stroke-dasharray ${arc.getAttribute('stroke-dasharray')}`);
-  const barP = parseFloat(p);
-  const ringP = 1 - parseFloat(offset) / length;
-  assert(Math.abs(barP - ringP) < 0.001, `bar (${barP}) and ring (${ringP.toFixed(4)}) out of sync`);
-  return barP;
+  return parseFloat(p);
+}
+
+// The ring moves in half-pixel steps: right to a quarter pixel (its circumference is about 138 px)
+function assertRing(env, expected, what) {
+  const p = progressOf(env);
+  assert(Math.abs(p - expected) <= 0.25 / 138 + 0.0001, `${what}: expected about ${expected}, got ${p}`);
 }
 
 // No attribute or inline style in the toolbar may hold NaN or Infinity
@@ -1445,26 +1458,26 @@ async function main() {
     has('.prog', 'overflow: hidden');
     has('.pf', 'position: absolute');
     has('.ring', 'position: absolute');
-    has('svg', 'pointer-events: none');
-    has('.fab', 'position: relative');
+    has('svg, svg *', 'pointer-events: none');
+    has('.mini .mini-play', 'position: relative');
     has('.wrap.collapsed .prog', 'display: none');
     for (const [sel, decls] of rules) {
       if (/\.(prog|pf|ph|pv|ring|rt|ra)\b/.test(sel) && /position:/.test(decls)) {
         assert(/position: absolute/.test(decls), `"${sel}" must stay position: absolute`);
       }
     }
-    // The in-flow toolbar is unchanged: the bar's controls, then the collapsed button. The progress
+    // The in-flow toolbar is unchanged: the bar's controls, then the collapsed mini pill. The progress
     // elements are the only additions, and they are all absolutely positioned overlays.
     const env = createEnv({ stored: enabled });
     runIn(env, source, SOURCE_FILE);
     const wrap = descendants(env.host().shadow).find((n) => n.classList.contains('wrap'));
     const classes = (n) => n.childNodes.map((c) => c.className);
-    assertEqual(classes(wrap), ['bar', 'prog', 'fab'], 'toolbar children');
+    assertEqual(classes(wrap), ['bar', 'prog', 'mini'], 'toolbar children');
     // v2.1.0: one More button ('on': this site has autoOpen) replaces the pin and layout buttons
     assertEqual(classes(wrap.childNodes[0]), ['grip', 'play', 'sep', 'seg', 'sep', 'step', 'speed', 'step', 'sep', 'more on', 'collapse', 'close'], 'bar children');
     assertEqual(classes(wrap.parentNode).filter((c) => c).map((c) => c.split(' ')[0]), ['wrap', 'pop', 'toast'], 'popover and toast are siblings of the toolbar');
     assertEqual(classes(wrap.childNodes[1]), ['pf ph', 'pf pv'], 'progress bar children');
-    assertEqual(classes(wrap.childNodes[2]), ['i-play', 'i-pause', 'ring'], 'collapsed button children');
+    assertEqual(classes(wrap.childNodes[2].childNodes[0]), ['i-play', 'i-pause', 'ring'], 'mini pill Play button children');
     assertEqual(wrap.childNodes[1].getAttribute('aria-hidden'), 'true', 'progress bar aria-hidden');
   });
 
@@ -1493,11 +1506,12 @@ async function main() {
       click(env, 'Collapse');
       env.frame();
       assert(tb.wrap.classList.contains('collapsed'), 'not collapsed');
-      assertEqual(progressOf(env), 0.5, 'progress after collapsing');
+      assertRing(env, 0.5, 'progress after collapsing');
       scrollWindow(env, 1000);
       env.frame();
-      assertEqual(progressOf(env), 0.2, 'progress while collapsed');
-      click(env, 'Paused, Expand controls');
+      assertRing(env, 0.2, 'progress while collapsed');
+      click(env, 'Expand controls');
+      assertEqual(progressOf(env), 0.2, 'progress right after expanding, before the next frame');
       env.frame();
       assert(!tb.wrap.classList.contains('collapsed'), 'not expanded');
       assertEqual(progressOf(env), 0.2, 'progress after expanding');
@@ -1744,7 +1758,7 @@ async function main() {
       assertEqual(env.rafs.size, 0, 'after the page became visible again');
       click(env, 'Collapse');
       env.frame();
-      click(env, 'Paused, Expand controls');
+      click(env, 'Expand controls');
       env.frame();
       assertEqual(env.rafs.size, 0, 'after collapsing and expanding');
     });
@@ -1955,7 +1969,7 @@ async function main() {
       // Collapsed: nothing to measure; expanding measures again
       click(env, 'Collapse');
       tb.bar.scrollHeight = 900;
-      click(env, 'Paused, Expand controls');
+      click(env, 'Expand controls');
       assert(!vertical(), 'expanding into a bar that does not fit');
       assertEqual([tb.inst.getSettings().layout, tb.env.saved().layout, tb.writes()], ['vertical', 'vertical', writes + 2], '[layout, saved layout, writes] (only collapse / expand saved)');
     });
@@ -2124,7 +2138,7 @@ async function main() {
       assert(!tb.playing(), 'playing on load');
       const s = tb.inst.getSettings();
       assertEqual([s.hasCustomized, s.autoOpen, s.collapsed, s.speed], [false, true, true, JSON.parse(stored).speed], 'settings [hasCustomized, autoOpen, collapsed, speed]');
-      assert(Number.isFinite(s.x) && Number.isFinite(s.y), 'collapsed button has no position');
+      assert(Number.isFinite(s.x) && Number.isFinite(s.y), 'the mini pill has no position');
       for (let i = 0; i < 30; i++) env.frame();
       env.advance(10000);
       tb.fire(env.windowTarget, 'resize', { bubbles: false });
@@ -2133,15 +2147,15 @@ async function main() {
       assertEqual([env.sandbox.pageYOffset, env.rafs.size, tb.writes(), env.store.get(STORAGE_KEY)], [0, 0, 0, stored], '[scroll, frames, writes, stored] while idle');
       assert(tb.wrap.classList.contains('dim'), 'undimmed without an interaction');
       // Expanding is the first interaction: the site is now customized, and the toolbar wakes up
-      tap(tb, tb.fab, POINTERS[0]);
+      tap(tb, tb.miniExpand, POINTERS[0]);
       assert(!tb.wrap.classList.contains('collapsed') && !tb.wrap.classList.contains('dim'), 'expected expanded + undimmed');
       const saved = env.saved();
       assertEqual([saved.collapsed, saved.hasCustomized, saved.autoOpen, tb.writes()], [false, true, true, 1], 'saved [collapsed, hasCustomized, autoOpen], writes');
       assert(!tb.playing(), 'expanding started playback');
     }
-    // Dragging the collapsed button is an interaction too: next time it opens there (last used state)
+    // Dragging the mini pill is an interaction too: next time it opens there (last used state)
     const tb = openStored({ name: USERSCRIPT_FILE, code: userscript }, pinnedFresh);
-    const p = press(tb, tb.fab, 'touch', 20, 20);
+    const p = press(tb, tb.miniPlay, 'touch', 20, 20);
     p.move(80, 0);
     p.release();
     const saved = tb.env.saved();
@@ -3411,7 +3425,752 @@ async function main() {
     }
   });
 
-  section(`16. v${RELEASE_VERSION} release readiness`);
+  // =========================================================================
+  // v2.1.1
+  // =========================================================================
+  const FAST = [2, 5, 10];
+  const ONE_FRAME = (speed) => 360 / 1.75 * speed / 60; // Distance scrolled in one 60 Hz frame: 6.9 px at 2.0x
+  const PEN = POINTERS[2];
+  const HALVES = [['Play / Pause', 'miniPlay'], ['Expand', 'miniExpand']];
+  const PILL = [52, 86];
+
+  // A collapsed toolbar on a long page, with the real geometry: a 52x86 pill (Play 50x50 above Expand 50x34) or the
+  // expanded bar, wherever the script puts it. `play` scrolls until the start easing is over.
+  function pillAt(a, { x = 100, y = 300, speed = 2, play = false, bar = [280, 92], screen, collapsed = true, layout } = {}) {
+    const tb = openToolbar(a, { x, y, speed, collapsed, layout: layout || 'horizontal' }, (env) => {
+      if (screen) Object.assign(env.sandbox, { innerWidth: screen[0], innerHeight: screen[1] });
+      windowPage(env, { scrollHeight: 500000, top: 1000 });
+      env.layout = (node) => {
+        const wrap = node.closest('.wrap');
+        if (!wrap) return null;
+        const small = wrap.classList.contains('collapsed');
+        const box = (dx, dy, w, h) => at((parseFloat(wrap.style.left) || 0) + dx, (parseFloat(wrap.style.top) || 0) + dy, w, h);
+        if (node === wrap) return box(0, 0, ...(small ? PILL : bar));
+        if (node.classList.contains('mini-play')) return small ? box(1, 1, 50, 50) : at(0, 0, 0, 0);
+        if (node.classList.contains('mini-expand')) return small ? box(1, 51, 50, 34) : at(0, 0, 0, 0);
+        return null;
+      };
+    });
+    tb.center = (node) => {
+      const r = node.getBoundingClientRect();
+      return [r.left + r.width / 2, r.top + r.height / 2];
+    };
+    // How far the page scrolls during `n` frames
+    tb.scrolls = (n = 10) => {
+      const from = tb.env.sandbox.pageYOffset;
+      for (let i = 0; i < n; i++) tb.env.frame();
+      return tb.env.sandbox.pageYOffset - from;
+    };
+    tb.press = (node, type) => press(tb, node, type, ...tb.center(node));
+    tb.tap = (node, kind) => { // Like tap(), in the middle of the node
+      const p = tb.press(node, kind.type);
+      tb.env.advance(80);
+      p.release();
+      if (kind.click) p.click();
+    };
+    if (play) {
+      tb.inst.toggle();
+      tb.scrolls(50);
+      assert(tb.scrolls() > 0, 'not scrolling');
+    }
+    return tb;
+  }
+  // The tap of `node` had its effect, exactly once
+  const tapped = (tb, node, before, what) => {
+    const play = node === tb.miniPlay;
+    assertEqual([tb.playing(), tb.collapsed()], play ? [!before, true] : [before, false], `${what}: [playing, collapsed]`);
+  };
+
+  section('16. Runtime: v2.1.1 mini pill and Apple Pencil taps at high speed');
+  await check('the mini pill is one frosted-glass capsule, vertical in both layouts: Play / Pause with the ring, a divider, Expand', () => {
+    const rules = cssRules(source);
+    const has = (sel, ...decls) => decls.forEach((d) => assert((rules.get(sel) || '').includes(d), `CSS rule "${sel}" must contain "${d}"`));
+    const size = (sel, prop) => parseFloat((new RegExp(`(?:^|[ ;])${prop}: ([\\d.]+)px`).exec(rules.get(sel) || '') || [])[1]);
+    has('.mini', 'display: none', 'flex-direction: column', 'border-radius: 999px', 'rgba(24, 24, 28,', '-webkit-backdrop-filter: blur(20px) saturate(170%)', '; backdrop-filter: blur(20px) saturate(170%)', 'touch-action: none');
+    has('.wrap.collapsed .mini', 'display: flex');
+    has('.wrap.collapsed .bar', 'display: none');
+    has('.mini button', 'touch-action: none', 'background: transparent');
+    has('.mini button:active', 'transform: none'); // The pill stays one piece: its halves do not shrink when pressed
+    const height = size('.mini .mini-play', 'height') + size('.mini .mini-expand', 'height') + 2;
+    assert(size('.mini', 'width') >= 50 && size('.mini', 'width') <= 54, `pill width ${size('.mini', 'width')}px`);
+    assert(height >= 82 && height <= 90, `pill height ${height}px`);
+    assertEqual(size('.mini button', 'width'), size('.mini', 'width') - 2, 'button width: the full pill inside its border');
+    assertEqual([size('.wrap .mini .sep', 'top'), size('.wrap .mini .sep', 'height')], [size('.mini .mini-play', 'height'), 1], 'divider [top, height]');
+    has('.wrap .mini .sep', 'position: absolute', 'margin: 0', 'pointer-events: none'); // No dead spot between the halves
+    for (const sel of rules.keys()) assert(!/is-vertical.*mini/.test(sel), `"${sel}": the pill must look the same in both layouts`);
+    has('.wrap.is-playing .mini-play', '#30d158');
+    has('.wrap.is-playing .ra', '#30d158');
+    has('.wrap.dim', 'opacity: .25');
+    for (const sel of ['.ring', '.rt', '.ra', '.i-play', '.i-pause']) assert(!/pointer-events: (?!none)/.test(rules.get(sel) || ''), `"${sel}" must not take pointer events`);
+
+    const env = createEnv({ stored: enabled });
+    runIn(env, source, SOURCE_FILE);
+    const nodes = descendants(env.host().shadow);
+    const mini = nodes.find((n) => n.classList.contains('mini'));
+    assertEqual(classesOf(mini), ['mini-play', 'mini-expand', 'sep'], 'pill children');
+    const [play, expand] = mini.childNodes;
+    assertEqual([play, expand].map((b) => [b.localName, b.getAttribute('type'), b.getAttribute('aria-label'), b.getAttribute('aria-pressed')]),
+      [['button', 'button', 'Play', 'false'], ['button', 'button', 'Expand controls', null]], 'buttons [tag, type, label, pressed]');
+    const pathOf = (b) => b.childNodes[0].childNodes[0].getAttribute('d');
+    const collapse = nodes.find((n) => n.classList.contains('collapse'));
+    assert(pathOf(expand) && pathOf(expand) !== pathOf(collapse), 'the Expand icon must differ from the Collapse icon');
+    const [track, arc] = play.childNodes[2].childNodes;
+    const r = parseFloat(arc.getAttribute('r'));
+    assertEqual([track.getAttribute('r'), arc.getAttribute('cx'), arc.getAttribute('cy')], [String(r), '25', '25'], 'ring [track radius, center]');
+    assert(r + 1 <= 24, `the ring (r = ${r}) touches the border of the pill`);
+    assert(Math.abs(parseFloat(arc.getAttribute('stroke-dasharray')) - 2 * Math.PI * r) < 0.01, 'the dash length is not the circumference');
+  });
+
+  for (const a of artifacts) {
+    // ---- the two buttons ----
+    await check(`${a.name}: Play / Pause on the pill toggles playback at once, once per tap, without expanding or saving (finger, mouse, Apple Pencil)`, () => {
+      for (const kind of POINTERS) {
+        for (const wait of kind.click ? [0, 60, 300, 600] : [0]) { // Safari may send the click late
+          const tb = pillAt(a);
+          for (let n = 1; n <= 4; n++) {
+            const on = n % 2 === 1;
+            const what = `${kind.name}, click after ${wait} ms, tap ${n}`;
+            const p = tb.press(tb.miniPlay, kind.type);
+            tb.env.advance(70);
+            p.release();
+            if (kind.type === 'pen') assertEqual(tb.playing(), on, `${what}: playing right on release`);
+            tb.env.advance(wait);
+            if (kind.click) p.click();
+            assertEqual([tb.playing(), tb.collapsed()], [on, true], `${what}: [playing, collapsed]`);
+            assertEqual([tb.miniPlay.getAttribute('aria-label'), tb.miniPlay.getAttribute('aria-pressed')], [on ? 'Pause' : 'Play', String(on)], `${what}: [aria-label, aria-pressed]`);
+            assertEqual(tb.scrolls() > 0, on, `${what}: page scrolls`);
+            tb.env.advance(200);
+          }
+          assertEqual([tb.writes(), tb.env.log.warnings], [0, []], `${kind.name}: [writes, warnings]`);
+        }
+      }
+    });
+
+    await check(`${a.name}: Expand on the pill opens the toolbar and leaves playback as it is (finger, mouse, Apple Pencil)`, () => {
+      for (const kind of POINTERS) {
+        for (const play of [false, true]) {
+          const what = `${kind.name}, ${play ? 'playing' : 'paused'}`;
+          const tb = pillAt(a, { play });
+          tb.tap(tb.miniExpand, kind);
+          tapped(tb, tb.miniExpand, play, what);
+          assertEqual([tb.env.saved().collapsed, tb.writes(), tb.speed()], [false, 1, 2], `${what}: [saved collapsed, writes, speed]`);
+          assertEqual(tb.scrolls(20) > 0, play, `${what}: page scrolls`);
+          assertEqual(tb.miniExpand.getAttribute('aria-label'), 'Expand controls', `${what}: aria-label`);
+        }
+      }
+    });
+
+    await check(`${a.name}: VoiceOver / keyboard clicks work on both halves; a double tap on the page still plays and pauses`, () => {
+      const tb = pillAt(a);
+      const only = (node) => tb.fire(node, 'click', {});
+      only(tb.miniPlay);
+      assertEqual([tb.playing(), tb.collapsed(), tb.scrolls() > 0], [true, true, true], 'Play: [playing, collapsed, scrolls]');
+      only(tb.miniPlay);
+      assertEqual([tb.playing(), tb.collapsed()], [false, true], 'Pause: [playing, collapsed]');
+      for (const on of [true, false]) {
+        for (let i = 0; i < 2; i++) {
+          touchPage(tb);
+          tb.env.advance(40);
+          touchPage(tb, 'touchend');
+          tb.env.advance(80);
+        }
+        assertEqual([tb.playing(), tb.collapsed()], [on, true], 'double tap: [playing, collapsed]');
+        tb.env.advance(500);
+      }
+      only(tb.miniExpand);
+      assertEqual([tb.playing(), tb.collapsed()], [false, false], 'Expand: [playing, collapsed]');
+    });
+
+    // ---- dragging ----
+    await check(`${a.name}: dragging either half (or the pill's edge) moves the pill as one, never taps, and freezes then eases scrolling`, () => {
+      for (const kind of POINTERS) {
+        for (const part of ['miniPlay', 'miniExpand', 'mini', 'wrap']) {
+          for (const play of [false, true]) {
+            const what = `${kind.name}, ${part}, ${play ? 'playing' : 'paused'}`;
+            const tb = pillAt(a, { play });
+            const cruise = play ? tb.scrolls(10) : 0;
+            const [x, y] = tb.center(tb.miniPlay);
+            const p = press(tb, tb[part], kind.type, x, y);
+            tb.env.advance(120); // the page has come to rest
+            p.move(x, y);
+            p.move(x + 30, y - 40);
+            assertEqual([tb.pos(), tb.wrap.classList.contains('dragging')], [[130, 260], true], `${what}: [position, dragging]`);
+            assert(tb.fire(tb[part], 'touchmove', {}).defaultPrevented, `${what}: touchmove not blocked`);
+            assertEqual(tb.scrolls(20), 0, `${what}: scrolled while dragging`);
+            p.move(x + 60, y - 80);
+            p.release();
+            if (kind.click) p.click();
+            tb.env.advance(30);
+            if (kind.click) p.click(); // a late one, too
+            assertEqual([tb.playing(), tb.collapsed(), tb.wrap.classList.contains('dragging')], [play, true, false], `${what}: [playing, collapsed, dragging] after the drag`);
+            const saved = tb.env.saved();
+            assertEqual([saved.x, saved.y, saved.collapsed, tb.writes()], [160, 220, true, 1], `${what}: saved [x, y, collapsed], writes`);
+            const first = tb.scrolls(5);
+            const later = tb.scrolls(40) && tb.scrolls(10);
+            if (play) assert(first < cruise / 2 && Math.abs(later - cruise) <= 3, `${what}: scrolling must ease back in (cruise ${cruise}, first 5 frames ${first}, later ${later})`);
+            else assertEqual([first, later], [0, 0], `${what}: scrolled while paused`);
+            // A tap right after the drag is a new press: it must work
+            const q = pillAt(a, { play });
+            const d = q.press(q[part], kind.type);
+            d.move(x + 60, y - 80);
+            d.release();
+            q.env.advance(100);
+            q.tap(q.miniPlay, kind);
+            assertEqual(q.playing(), !play, `${what}: a tap 100 ms after a drag`);
+          }
+        }
+      }
+    });
+
+    await check(`${a.name}: a drag stays inside the screen edges`, () => {
+      const tb = pillAt(a, { play: true });
+      const p = tb.press(tb.miniExpand, 'pen');
+      for (const [dx, dy, x, y] of [[2000, 2000, 390 - 52 - 8, 844 - 86 - 8], [-2000, -2000, 8, 8]]) {
+        p.move(100 + dx, 300 + dy);
+        assertEqual(tb.pos(), [x, y], 'position');
+      }
+      p.release();
+      assertEqual([tb.env.saved().x, tb.env.saved().y], [8, 8], 'saved position');
+    });
+
+    // ---- scroll freeze ----
+    await check(`${a.name}: at 2.0x, 5.0x and 10.0x, an Apple Pencil press on either half stops the page at once and the release frees it before the action`, () => {
+      for (const speed of [0.5, 1, ...FAST]) {
+        for (const kind of POINTERS) {
+          for (const [name, key] of HALVES) {
+            const what = `${speed}x, ${kind.name}, ${name}`;
+            const tb = pillAt(a, { speed, play: true });
+            const p = tb.press(tb[key], kind.type);
+            assertEqual(tb.scrolls(8), 0, `${what}: scrolled during the press`);
+            // The freeze ends on window (capture phase), before any button sees the release
+            const stop = (e) => { e._stopped = true; };
+            tb.env.windowTarget.addEventListener('pointerup', stop, true);
+            p.release();
+            assert(tb.playing() && tb.scrolls(12) > 0, `${what}: still frozen when the release reaches the button`);
+            tb.env.windowTarget.removeEventListener('pointerup', stop, true);
+
+            const tb2 = pillAt(a, { speed, play: true });
+            tb2.tap(tb2[key], kind);
+            tapped(tb2, tb2[key], true, what);
+            assertEqual(tb2.scrolls(20) > 0, key === 'miniExpand', `${what}: page scrolls after the tap`);
+          }
+          // Paused: a tap on Play scrolls from the next frames on
+          const tb = pillAt(a, { speed });
+          tb.tap(tb.miniPlay, kind);
+          assert(tb.scrolls(20) > 0, `${speed}x, ${kind.name}: Play did not start scrolling`);
+        }
+      }
+    });
+
+    await check(`${a.name}: the freeze works for a custom scroll container too`, () => {
+      let box = null;
+      const tb = openToolbar(a, { collapsed: true, speed: 5 }, (env) => {
+        windowPage(env, { scrollHeight: 844 });
+        box = scrollBox(env, 90000, 800);
+      });
+      tb.inst.toggle();
+      for (let i = 0; i < 40; i++) tb.env.frame();
+      const p = press(tb, tb.miniPlay, 'pen');
+      const top = box.scrollTop;
+      assert(top > 0, 'not scrolling');
+      for (let i = 0; i < 20; i++) tb.env.frame();
+      assertEqual(box.scrollTop, top, 'container position during the press');
+      p.release();
+      assert(!tb.playing(), 'tap lost');
+    });
+
+    await check(`${a.name}: the page never stays frozen: release elsewhere, pointercancel, hidden page, pagehide, window blur, destroy()`, () => {
+      const hide = (tb, hidden) => {
+        tb.env.document.hidden = hidden;
+        tb.fire(tb.env.document, 'visibilitychange', { bubbles: false });
+      };
+      const ways = {
+        'release outside': (tb, ev) => tb.fire(tb.env.windowTarget, 'pointerup', Object.assign({}, ev, { clientX: 380, clientY: 800 })),
+        'cancel outside': (tb, ev) => tb.fire(tb.env.windowTarget, 'pointercancel', ev),
+        pointercancel: (tb, ev, node) => tb.fire(node, 'pointercancel', ev),
+        'page hidden': (tb) => { hide(tb, true); hide(tb, false); },
+        pagehide: (tb) => tb.fire(tb.env.windowTarget, 'pagehide', { bubbles: false }),
+        blur: (tb) => tb.fire(tb.env.windowTarget, 'blur', { bubbles: false })
+      };
+      for (const [how, act] of Object.entries(ways)) {
+        for (const type of ['pen', 'touch', 'mouse']) {
+          for (const [name, key] of HALVES) {
+            for (const drag of [false, true]) {
+              const what = `${how}, ${type}, ${name}${drag ? ', dragging' : ''}`;
+              const tb = pillAt(a, { speed: 5, play: true });
+              const [x, y] = tb.center(tb[key]);
+              const p = tb.press(tb[key], type);
+              if (drag) p.move(x + 50, y);
+              tb.env.advance(500); // too long for a cancelled press to count as a tap
+              assertEqual(tb.scrolls(5), 0, `${what}: not frozen`);
+              act(tb, { pointerId: p.id, pointerType: type, clientX: x, clientY: y }, tb[key]);
+              assert(tb.scrolls(20) > 0, `${what}: page stays frozen`);
+              assertEqual([tb.playing(), tb.collapsed()], [true, true], `${what}: [playing, collapsed]`);
+              if (how.endsWith('outside')) continue;
+              // The press is over: a late release does nothing, the position is kept, and the pill dims again
+              assertEqual([tb.pos()[0], tb.wrap.classList.contains('dragging')], [drag ? 150 : 100, false], `${what}: [x, dragging]`);
+              if (type === 'pen') p.release();
+              assertEqual([tb.playing(), tb.collapsed()], [true, true], `${what}: a late release tapped: [playing, collapsed]`);
+              tb.env.advance(3600);
+              assert(tb.wrap.classList.contains('dim'), `${what}: never dims again`);
+            }
+          }
+        }
+      }
+      for (const drag of [false, true]) {
+        const tb = pillAt(a, { speed: 5, play: true });
+        const p = tb.press(tb.miniPlay, 'pen');
+        if (drag) p.move(300, 400);
+        tb.inst.destroy();
+        assertEqual([tb.env.timers.size, tb.env.rafs.size, tb.env.activeListeners(), !!tb.env.host()], [0, 0, 0, false], 'after destroy(): [timers, frames, listeners, toolbar]');
+        p.move(200, 200);
+        p.release();
+        p.click();
+        tb.env.advance(2000);
+        assertEqual([tb.env.timers.size, tb.env.rafs.size, tb.env.log.warnings], [0, 0, []], 'later: [timers, frames, warnings]');
+      }
+    });
+
+    await check(`${a.name}: the expanded toolbar freezes the page too, but + / - repeat and speed scrubbing keep it scrolling to show the new speed`, () => {
+      for (const kind of POINTERS) {
+        const open = () => pillAt(a, { speed: 5, play: true, collapsed: false });
+        for (const part of ['grip', 'bar', 'plus', 'more', 'close', 'label', 'autoNext']) {
+          const tb = open();
+          const p = press(tb, tb[part], kind.type);
+          assertEqual(tb.scrolls(8), 0, `${kind.name}, ${part}: scrolled during the press`);
+          tb.fire(tb.env.windowTarget, 'pointerup', { pointerId: 999, pointerType: 'touch' }); // another finger, on the page
+          assertEqual(tb.scrolls(4), 0, `${kind.name}, ${part}: freed by another pointer`);
+          p.release();
+          if (part === 'close' && kind.type === 'pen') continue; // the pencil closed the toolbar
+          assert(tb.scrolls(12) > 0, `${kind.name}, ${part}: still frozen after the release`);
+        }
+        let tb = open();
+        press(tb, tb.plus, kind.type);
+        tb.env.advance(500);
+        assert(tb.speed() > 5 && tb.scrolls(20) > 0, `${kind.name}: the page must scroll while + repeats`);
+        tb = open();
+        const p = press(tb, tb.label, kind.type, 60, 20);
+        p.move(64, 20);
+        assertEqual(tb.scrolls(5), 0, `${kind.name}: scrolled before scrubbing started`);
+        p.move(110, 20);
+        assert(tb.speed() > 5 && tb.scrolls(20) > 0, `${kind.name}: the page must scroll while scrubbing`);
+      }
+    });
+
+    // ---- Apple Pencil: tap or drag ----
+    await check(`${a.name}: Apple Pencil jitter up to 12 px still taps at any speed and leaves the pill in place; more is a drag that never taps`, () => {
+      for (const speed of FAST) {
+        for (const kind of POINTERS.slice(2)) {
+          for (const [name, key] of HALVES) {
+            for (const play of [true, false]) {
+              const what = `${speed}x, ${kind.name}, ${name}, ${play ? 'playing' : 'paused'}`;
+              const tb = pillAt(a, { speed, play });
+              const [x, y] = tb.center(tb[key]);
+              const p = tb.press(tb[key], 'pen');
+              for (const [dx, dy] of [[3, 0], [-7, 2], [0, 9], [11, -3], [-8, -8], [6, 5], [-11, 4]]) {
+                p.move(x + dx, y + dy);
+                tb.env.advance(8);
+              }
+              assertEqual([tb.pos(), tb.wrap.classList.contains('dragging')], [[100, 300], false], `${what}: [position, dragging] while trembling`);
+              p.release();
+              if (kind.click) p.click();
+              tapped(tb, tb[key], play, what);
+
+              const tb2 = pillAt(a, { speed, play });
+              const q = tb2.press(tb2[key], 'pen');
+              q.move(x + 9, y);
+              assertEqual(tb2.pos(), [100, 300], `${what}: moved within the threshold`);
+              q.move(x + 13, y);
+              assertEqual([tb2.pos(), tb2.wrap.classList.contains('dragging')], [[113, 300], true], `${what}: [position, dragging] past the threshold`);
+              q.move(x, y); // even back at the start it stays a drag
+              q.release();
+              if (kind.click) q.click();
+              assertEqual([tb2.playing(), tb2.collapsed()], [play, true], `${what}: a drag tapped: [playing, collapsed]`);
+            }
+          }
+        }
+      }
+      // Finger and mouse keep the 6 px threshold
+      for (const type of ['touch', 'mouse']) {
+        const tb = pillAt(a);
+        const [x, y] = tb.center(tb.miniPlay);
+        const p = tb.press(tb.miniPlay, type);
+        p.move(x + 6, y);
+        assertEqual(tb.pos(), [100, 300], `${type}: 6 px`);
+        p.move(x + 7, y);
+        assertEqual(tb.pos(), [107, 300], `${type}: 7 px`);
+      }
+    });
+
+    await check(`${a.name}: positions that lag behind a fast page (one or two frames of scrolling) are neither a drag nor a missed tap`, () => {
+      for (const speed of FAST) {
+        for (const frames of [1, 2, -1]) {
+          const lag = ONE_FRAME(speed) * frames;
+          for (const type of ['pen', 'touch']) {
+            for (const [name, key] of HALVES) {
+              for (const late of [false, true]) { // the first event may also come long after the page stopped
+                const what = `${speed}x, ${type}, ${name}, ${lag.toFixed(1)} px${late ? ', late' : ''}`;
+                const tb = pillAt(a, { speed, play: true });
+                const [x, y] = tb.center(tb[key]);
+                const p = press(tb, tb[key], type, x, y - lag); // reported too high by the lag...
+                tb.env.advance(late ? 250 : 16);
+                p.move(x, y); // ...then right, although the pencil did not move
+                tb.env.advance(16);
+                for (const [dx, dy] of [[3, -4], [-4, 4], [1, 1]]) p.move(x + dx, y + dy); // trembling on top of it
+                assertEqual(tb.pos(), [100, 300], `${what}: the pill moved`);
+                p.release();
+                p.click();
+                tapped(tb, tb[key], true, what);
+
+                // Dragging after that: the pill follows the pointer without jumping by the lag
+                const tb2 = pillAt(a, { speed, play: true });
+                const q = press(tb2, tb2[key], type, x, y - lag);
+                tb2.env.advance(late ? 250 : 16);
+                q.move(x, y);
+                tb2.env.advance(150);
+                q.move(x, y);
+                q.move(x + 20, y - 50);
+                assertEqual(tb2.pos(), [120, 250], `${what}: position while dragging`);
+                q.release();
+              }
+            }
+          }
+        }
+        // The other way round: right when it went down, then off by the lag, up to the release (and right again if it is late)
+        for (const frames of [1, 2, -1, -2]) {
+          const lag = ONE_FRAME(speed) * frames;
+          for (const [name, key] of HALVES) {
+            for (const back of [false, true]) {
+              const what = `${speed}x, ${name}, then ${lag.toFixed(1)} px off${back ? ' and back' : ''}`;
+              const tb = pillAt(a, { speed, play: true });
+              const [x, y] = tb.center(tb[key]);
+              const p = tb.press(tb[key], 'pen');
+              tb.env.advance(16);
+              p.move(x, y + lag);
+              tb.env.advance(back ? 120 : 16);
+              if (back) p.move(x, y);
+              assertEqual([tb.pos(), tb.wrap.classList.contains('dragging')], [[100, 300], false], `${what}: [position, dragging]`);
+              p.release(); // no click follows: the pencil path alone must do it
+              tapped(tb, tb[key], true, what);
+            }
+          }
+        }
+        // It never applies sideways: a quick, slanted first move is a drag, and the pill stays under the pointer
+        for (const type of ['pen', 'touch']) {
+          const tb = pillAt(a, { speed, play: true });
+          const [x, y] = tb.center(tb.miniPlay);
+          const p = press(tb, tb.miniPlay, type, x, y);
+          tb.env.advance(16);
+          p.move(x + 40, y + 30);
+          assertEqual(tb.pos(), [140, 330], `${speed}x, ${type}: a quick, slanted drag`);
+        }
+        // The allowance is only for that jump: vertical dragging starts normally once the page has settled...
+        const tb = pillAt(a, { speed, play: true });
+        const [x, y] = tb.center(tb.miniPlay);
+        const p = tb.press(tb.miniPlay, 'pen');
+        tb.env.advance(120);
+        p.move(x, y);
+        p.move(x, y + 13);
+        assertEqual(tb.pos(), [100, 313], `${speed}x: a slow vertical drag`);
+        // ...and a paused page has none
+        const still = pillAt(a, { speed });
+        const q = still.press(still.miniPlay, 'pen');
+        q.move(x, y + 13);
+        assertEqual(still.pos(), [100, 313], `${speed}x, paused: position`);
+      }
+    });
+
+    await check(`${a.name}: lifting the pencil far from the button never taps, with or without a move before it`, () => {
+      for (const speed of FAST) {
+        for (const [name, key] of HALVES) {
+          for (const [dx, dy] of [[60, 0], [-60, 0], [0, 200], [0, -200], [200, 300]]) {
+            for (const move of [false, true]) {
+              const what = `${speed}x, ${name}, ${dx},${dy}${move ? ' after a move' : ''}`;
+              const tb = pillAt(a, { speed, play: true });
+              const [x, y] = tb.center(tb[key]);
+              const p = tb.press(tb[key], 'pen');
+              tb.env.advance(60);
+              if (move) p.move(x + dx, y + dy);
+              tb.fire(tb[key], 'pointerup', { pointerId: p.id, pointerType: 'pen', clientX: x + dx, clientY: y + dy });
+              assertEqual([tb.playing(), tb.collapsed()], [true, true], `${what}: [playing, collapsed]`);
+              if (!move) assertEqual([tb.pos(), tb.writes()], [[100, 300], 0], `${what}: [position, writes]`);
+              assert(tb.scrolls(12) > 0, `${what}: page stays frozen`);
+            }
+          }
+        }
+      }
+    });
+
+    await check(`${a.name}: a quick pencil flick up or down from a fast page is no tap, nor is a pencil that left a toolbar button and came back`, () => {
+      for (const [name, key] of HALVES) {
+        for (const dy of [95, -95]) { // at 10.0x this is within three frames of scrolling, but too far from the button
+          const tb = pillAt(a, { speed: 10, play: true });
+          const [x, y] = tb.center(tb[key]);
+          const p = tb.press(tb[key], 'pen');
+          tb.env.advance(16);
+          tb.fire(tb[key], 'pointerup', { pointerId: p.id, pointerType: 'pen', clientX: x, clientY: y + dy });
+          assertEqual([tb.playing(), tb.collapsed()], [true, true], `${name}, ${dy} px: [playing, collapsed]`);
+        }
+      }
+      const tb = pillAt(a, { collapsed: false });
+      const btn = findButton(tb.env, 'Collapse');
+      const [x, y] = tb.center(btn);
+      const p = press(tb, btn, 'pen', x, y);
+      p.move(x + 40, y);
+      p.move(x, y);
+      p.release();
+      assertEqual([tb.collapsed(), tb.pos()], [false, [100, 300]], 'toolbar button: [collapsed, position]');
+    });
+
+    await check(`${a.name}: a quick, unmoved pencil press that Safari cancels counts as one tap; a drag, a slow press, a far cancel, a finger or a mouse never does`, () => {
+      const cancelAt = (tb, p, node, type, pos) => tb.fire(node, 'pointercancel', Object.assign({ pointerId: p.id, pointerType: type }, pos));
+      for (const speed of FAST) {
+        for (const [name, key] of HALVES) {
+          for (const [how, pos] of [['without a position', {}], ['with a position', null]]) {
+            for (const click of [null, 0, 300]) {
+              const what = `${speed}x, ${name}, ${how}, click ${click}`;
+              const tb = pillAt(a, { speed, play: true });
+              const [x, y] = tb.center(tb[key]);
+              const p = tb.press(tb[key], 'pen');
+              tb.env.advance(150);
+              p.move(x + 4, y + 3);
+              tb.env.advance(200);
+              cancelAt(tb, p, tb[key], 'pen', pos || { clientX: x + 4, clientY: y + 3 });
+              if (click !== null) {
+                tb.env.advance(click);
+                p.click();
+              }
+              p.release(); // a stray release after the cancel
+              tapped(tb, tb[key], true, what);
+              assertEqual(tb.scrolls(20) > 0, key === 'miniExpand', `${what}: page scrolls`);
+            }
+          }
+          const never = {
+            'after a drag': (tb, p, x, y) => { p.move(x + 40, y); cancelAt(tb, p, tb[key], 'pen', {}); },
+            'after a drag back to the start': (tb, p, x, y) => { p.move(x + 40, y); p.move(x, y); cancelAt(tb, p, tb[key], 'pen', { clientX: x, clientY: y }); },
+            'after 450 ms': (tb, p, x, y) => { tb.env.advance(450); cancelAt(tb, p, tb[key], 'pen', { clientX: x, clientY: y }); },
+            'cancelled 20 px away, still on the button': (tb, p, x, y) => { cancelAt(tb, p, tb[key], 'pen', { clientX: x + 20, clientY: y }); },
+            'far outside': (tb, p) => cancelAt(tb, p, tb[key], 'pen', { clientX: 300, clientY: 780 })
+          };
+          for (const [how, act] of Object.entries(never)) {
+            const tb = pillAt(a, { speed, play: true });
+            const p = tb.press(tb[key], 'pen');
+            act(tb, p, ...tb.center(tb[key]));
+            tb.env.advance(50);
+            assertEqual([tb.playing(), tb.collapsed(), tb.wrap.classList.contains('dragging')], [true, true, false], `${speed}x, ${name}, ${how}: [playing, collapsed, dragging]`);
+            assertEqual(tb.pos(), [how.endsWith('a drag') ? 140 : 100, 300], `${speed}x, ${name}, ${how}: position`);
+            assert(tb.scrolls(12) > 0, `${speed}x, ${name}, ${how}: page stays frozen`);
+          }
+          for (const type of ['touch', 'mouse']) {
+            const tb = pillAt(a, { speed, play: true });
+            const p = tb.press(tb[key], type);
+            tb.env.advance(50);
+            cancelAt(tb, p, tb[key], type, {});
+            assertEqual([tb.playing(), tb.collapsed(), tb.scrolls(12) > 0], [true, true, true], `${speed}x, ${name}, ${type}: [playing, collapsed, scrolls]`);
+          }
+        }
+      }
+    });
+
+    await check(`${a.name}: the pencil's click never fires a second action, not even on the button that is under it after expanding or collapsing`, () => {
+      const fast = (tb) => findButton(tb.env, 'Fast (2.0x)');
+      let tb = pillAt(a, { speed: 5 });
+      let p = tb.press(tb.miniExpand, 'pen');
+      p.release();
+      assert(!tb.collapsed(), 'not expanded');
+      tb.env.advance(300);
+      tb.fire(fast(tb), 'click', {}); // the toolbar is under the pencil now
+      assertEqual([tb.speed(), tb.playing(), tb.collapsed()], [5, false, false], 'expand: [speed, playing, collapsed]');
+      tap(tb, fast(tb), PEN); // the next real tap works
+      assertEqual(tb.speed(), 2, 'speed after the next tap');
+
+      tb = pillAt(a, { collapsed: false });
+      p = press(tb, findButton(tb.env, 'Collapse'), 'pen');
+      p.release();
+      tb.fire(tb.miniPlay, 'click', {});
+      assertEqual([tb.collapsed(), tb.playing()], [true, false], 'collapse: [collapsed, playing]');
+
+      // The pencil sent no click: a finger right after it is not ignored; neither is a click later on
+      tb = pillAt(a);
+      tb.tap(tb.miniPlay, POINTERS[3]);
+      tb.env.advance(100);
+      tb.tap(tb.miniPlay, POINTERS[0]);
+      assertEqual(tb.playing(), false, 'finger 100 ms after the pencil');
+      tb.tap(tb.miniPlay, POINTERS[3]);
+      tb.env.advance(800);
+      tb.fire(tb.miniPlay, 'click', {});
+      assertEqual(tb.playing(), false, 'VoiceOver click 800 ms after the pencil');
+
+      // Quick pencil taps with late clicks: tap 1's click arrives while tap 2 is down
+      tb = pillAt(a);
+      tb.press(tb.miniPlay, 'pen').release();
+      tb.env.advance(120);
+      p = tb.press(tb.miniPlay, 'pen');
+      p.click();
+      assertEqual(tb.playing(), true, 'playing after the first late click');
+      p.release();
+      p.click();
+      assertEqual(tb.playing(), false, 'playing after the second tap');
+    });
+
+    await check(`${a.name}: each press captures its pointer once, on one element, and leaves the release to the browser`, () => {
+      for (const kind of POINTERS.slice(0, 3)) {
+        for (const [part, node] of [['miniPlay'], ['miniExpand'], ['grip'], ['bar'], ['autoNext', 'autoNext']]) {
+          const button = part !== 'grip' && part !== 'bar';
+          if (node && kind.type !== 'pen') continue; // popover buttons: only the pencil is tracked
+          const tb = pillAt(a, { collapsed: part.startsWith('mini') });
+          const p = press(tb, tb[part], kind.type);
+          p.move(200, 200);
+          p.move(210, 220);
+          p.release();
+          assertEqual(tb.env.log.captures.map(([what, id, n]) => [what, id === p.id, n === tb[part]]), [['set', true, true]], `${kind.name}, ${part}${button ? '' : ' (no button)'}: captures [what, same pointer, same element]`);
+        }
+      }
+    });
+
+    await check(`${a.name}: a second finger takes the press over cleanly`, () => {
+      const tb = pillAt(a, { play: true });
+      const [x, y] = tb.center(tb.miniPlay);
+      const one = tb.press(tb.miniPlay, 'touch');
+      one.move(x + 40, y);
+      const two = tb.press(tb.miniExpand, 'touch');
+      assertEqual([tb.wrap.classList.contains('dragging'), tb.env.saved().x], [false, 140], 'first drag ended [dragging, saved x]');
+      one.move(x + 90, y);
+      assertEqual(tb.pos(), [140, 300], 'the first finger still drags');
+      one.release();
+      assertEqual(tb.scrolls(5), 0, 'freed while the second finger is down');
+      two.release();
+      two.click();
+      assertEqual([tb.collapsed(), tb.playing(), tb.scrolls(20) > 0], [false, true, true], '[collapsed, playing, scrolls]');
+    });
+
+    // ---- progress ring ----
+    await check(`${a.name}: scrolling writes only the visible indicator, and only when it moves by a visible step`, () => {
+      const spy = (tb) => {
+        const n = { ring: 0, bar: 0 };
+        const nodes = descendants(tb.env.host().shadow);
+        for (const [key, cls] of [['ring', 'ra'], ['bar', 'prog']]) {
+          const style = nodes.find((x) => x.classList.contains(cls)).style;
+          const set = style.setProperty;
+          style.setProperty = function (...args) { n[key]++; return set.apply(this, args); };
+        }
+        return n;
+      };
+      for (const collapsed of [true, false]) {
+        const tb = openToolbar(a, { collapsed, speed: 2 }, (env) => windowPage(env, { scrollHeight: 20844 }));
+        const n = spy(tb);
+        tb.inst.toggle();
+        for (let i = 0; i < 600; i++) tb.env.frame();
+        const p = tb.env.sandbox.pageYOffset / 20000;
+        assert(p > 0.15, `scrolled only ${p}`);
+        const steps = p * (collapsed ? 276 : 1000);
+        const written = collapsed ? n.ring : n.bar;
+        assertEqual(collapsed ? n.bar : n.ring, 0, `collapsed ${collapsed}: writes to the hidden indicator`);
+        assert(Math.abs(written - steps) <= 1, `collapsed ${collapsed}: ${written} writes for ${steps.toFixed(1)} steps in 600 frames`);
+        if (collapsed) assertRing(tb.env, p, 'ring');
+        else assertEqual(progressOf(tb.env), Math.round(p * 1000) / 1000, 'bar');
+        // Pressed: the page stands still, so nothing is written at all
+        const q = press(tb, collapsed ? tb.miniPlay : tb.grip, 'pen');
+        const before = n.ring + n.bar;
+        for (let i = 0; i < 60; i++) tb.env.frame();
+        assertEqual(n.ring + n.bar, before, `collapsed ${collapsed}: writes during a press`);
+        q.release();
+      }
+      // Switching while playing: the other indicator is right at once, before the next frame
+      const tb = openToolbar(a, { collapsed: true, speed: 10 }, (env) => windowPage(env, { scrollHeight: 10844, top: 2000 }));
+      tb.inst.toggle();
+      for (let i = 0; i < 60; i++) tb.env.frame();
+      const p = tb.env.sandbox.pageYOffset / 10000;
+      click(tb.env, 'Expand controls');
+      assert(Math.abs(progressOf(tb.env) - p) <= 0.001, `bar after expanding: ${progressOf(tb.env)}, page at ${p}`);
+      for (let i = 0; i < 40; i++) tb.env.frame();
+      click(tb.env, 'Collapse');
+      assertRing(tb.env, tb.env.sandbox.pageYOffset / 10000, 'ring after collapsing');
+      assertNoBadValues(tb.env);
+    });
+
+    // ---- edges ----
+    await check(`${a.name}: expanding and collapsing near the edges stays on screen, and the pill returns to where it was parked`, () => {
+      const screens = [
+        { screen: [1180, 820], bar: [565, 50], layout: 'horizontal' }, // iPad, landscape
+        { screen: [820, 1180], bar: [73, 450], layout: 'vertical' },   // iPad, portrait
+        { screen: [390, 844], bar: [73, 450], layout: 'vertical' },    // iPhone
+        { screen: [390, 844], bar: [374, 92], layout: 'horizontal' }   // iPhone, bar as wide as the screen
+      ];
+      const inside = (tb, [W, H], what) => {
+        const r = tb.wrap.getBoundingClientRect();
+        assert(r.left >= 8 && r.top >= 8 && r.right <= W - 8 && r.bottom <= H - 8, `${what}: off screen (${r.left},${r.top} - ${r.right},${r.bottom})`);
+      };
+      for (const s of screens) {
+        const [W, H] = s.screen;
+        for (const x of [8, Math.round(W / 2), W - 52 - 8]) {
+          for (const y of [8, Math.round(H / 2), H - 86 - 8]) {
+            const what = `${W}x${H} ${s.layout}, pill at ${x},${y}`;
+            const tb = pillAt(a, Object.assign({ x, y }, s));
+            for (let i = 0; i < 2; i++) {
+              click(tb.env, 'Expand controls');
+              inside(tb, s.screen, `${what}, expanded`);
+              click(tb.env, 'Collapse');
+              inside(tb, s.screen, `${what}, collapsed`);
+              assertEqual([tb.pos(), [tb.env.saved().x, tb.env.saved().y]], [[x, y], [x, y]], `${what}: [position, saved] after expanding and collapsing`);
+            }
+          }
+        }
+        // A pill saved by v2.1.0 (a 50x50 button in the corner) is moved up to fit
+        const old = pillAt(a, Object.assign({ x: W - 58, y: H - 58 }, s));
+        inside(old, s.screen, `${W}x${H}: v2.1.0 position`);
+
+        // The toolbar was dragged meanwhile: the pill appears there, on the right margin if the toolbar is on it
+        const tb = pillAt(a, Object.assign({ x: 8, y: 8 }, s));
+        click(tb.env, 'Expand controls');
+        const p = press(tb, tb.grip, 'touch', 20, 20);
+        p.move(20 + 5000, 20 + 200);
+        p.release();
+        tb.env.advance(500);
+        const y = tb.pos()[1];
+        click(tb.env, 'Collapse');
+        assertEqual(tb.pos(), [W - 52 - 8, y], `${W}x${H} ${s.layout}: pill after dragging the toolbar to the right`);
+      }
+      // Away from the edges the top left corner stays, as before
+      const tb = pillAt(a, { screen: [1180, 820], bar: [565, 50], collapsed: false, x: 300, y: 400 });
+      click(tb.env, 'Collapse');
+      assertEqual(tb.pos(), [300, 400], 'collapsing in the middle');
+      click(tb.env, 'Expand controls');
+      assertEqual(tb.pos(), [300, 400], 'expanding in the middle');
+      // Rotated while expanded: never off screen
+      const r = pillAt(a, { screen: [1180, 820], bar: [565, 50], x: 1120, y: 726 });
+      click(r.env, 'Expand controls');
+      Object.assign(r.env.sandbox, { innerWidth: 820, innerHeight: 600 });
+      r.fire(r.env.windowTarget, 'orientationchange', { bubbles: false });
+      r.env.advance(500);
+      click(r.env, 'Collapse');
+      inside(r, [820, 600], 'collapsed after rotating');
+    });
+
+    // ---- dimming ----
+    await check(`${a.name}: the pill dims after 3.5 s, playing or not; pressing it wakes it at once and holding it keeps it awake`, () => {
+      for (const play of [false, true]) {
+        for (const type of ['touch', 'pen']) {
+          const tb = pillAt(a, { play });
+          const dim = () => tb.wrap.classList.contains('dim');
+          tb.env.advance(3600);
+          assert(dim(), 'not dimmed');
+          const p = tb.press(tb.miniExpand, type);
+          assert(!dim(), `${type}: a press did not wake it`);
+          tb.env.advance(4000);
+          assert(!dim(), `${type}: dimmed while held`);
+          p.move(300, 200);
+          p.release();
+          tb.env.advance(3300);
+          assert(!dim(), `${type}: dimmed too early`);
+          tb.env.advance(300);
+          assert(dim(), `${type}: not dimmed again after the drag`);
+        }
+      }
+    });
+  }
+
+  section(`17. v${RELEASE_VERSION} release readiness`);
   await check(`package.json, package-lock.json and @version are all ${RELEASE_VERSION}`, () => {
     const lock = JSON.parse(read('package-lock.json'));
     const metaVersion = (/^\/\/ @version\s+(\S+)$/m.exec(userscript) || [])[1];
@@ -3462,6 +4221,15 @@ async function main() {
     ];
     const missing = required.filter((text) => !readme.includes(text));
     assert(!missing.length, `missing: ${missing.join(', ')}`);
+    const badge = readme.match(/img\.shields\.io\/badge\/version-v([\d.]+)-/g);
+    assertEqual(badge, [`img.shields.io/badge/version-v${RELEASE_VERSION}-`], 'version badge');
+    assert(readme.includes(`**Current version: v${RELEASE_VERSION}**`), 'the "Current version" line is out of date');
+  });
+  await check('README.md describes the mini pill, and nothing still expands on a tap on the progress ring', () => {
+    const missing = ['mini pill', '**Mini pill: ▶ / ❚❚**', '**Mini pill: expand**', 'progress ring'].filter((text) => !readme.includes(text));
+    assert(!missing.length, `missing: ${missing.join(', ')}`);
+    const stale = /floating button|collapsed button|tap the button to expand/.exec(readme);
+    assert(!stale, `still describes the old collapsed button: ${stale && stale[0]}`);
   });
   await check('README.md relative links resolve to files in the repository', () => {
     const links = [...readme.matchAll(/\]\(\.\/([^)#?\s]+)\)/g)].map((m) => m[1]);
@@ -3500,12 +4268,18 @@ async function main() {
     assert(fields.includes('autoNext'), `record without autoNext: ${fields}`);
     assert(!missing.length, `missing: ${missing.join(', ')}`);
   });
-  await check(`CHANGELOG.md has a dated ${RELEASE_VERSION} entry on top with Added and Changed, and a link for it`, () => {
+  await check(`TERMS.md and PRIVACY.md name version ${RELEASE_VERSION} in their header`, () => {
+    for (const file of ['TERMS.md', 'PRIVACY.md']) {
+      const header = read(file).split('\n').slice(0, 4).join('\n');
+      assert(header.includes(`**Auto-Scroll for Safari**, version ${RELEASE_VERSION}.`), `${file}: ${JSON.stringify(header)}`);
+    }
+  });
+  await check(`CHANGELOG.md has a dated ${RELEASE_VERSION} entry on top with Changed and Fixed, and a link for it`, () => {
     const changelog = read('CHANGELOG.md');
     const entries = changelog.split(/^## (?=\[)/m).slice(1);
     const latest = entries[0] || '';
     assert(new RegExp(`^\\[${RELEASE_VERSION.replace(/\./g, '\\.')}\\] - \\d{4}-\\d{2}-\\d{2}\\n`).test(latest), `the first entry is ${JSON.stringify(latest.split('\n')[0])}`);
-    for (const heading of ['### Added', '### Changed']) assert(latest.includes(`\n${heading}\n`), `${heading} is missing`);
+    for (const heading of ['### Changed', '### Fixed']) assert(latest.includes(`\n${heading}\n`), `${heading} is missing`);
     assert(changelog.includes(`\n[${RELEASE_VERSION}]: https://github.com/`), 'no link reference for the version');
   });
 
