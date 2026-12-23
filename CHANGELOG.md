@@ -4,6 +4,25 @@ All notable changes to Auto-Scroll for Safari are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.1] - 2026-12-23
+
+### Changed
+
+- **Collapsed mini pill:** the round button is replaced by a single frosted-glass pill (52 × 86 px), vertical in both layouts. **Play / Pause** with the live progress ring is on top and now plays or pauses directly; before, a tap there only expanded the toolbar. A thin divider separates it from a compact **Expand** button, which leaves playback as it is.
+- The whole pill moves as one piece when you drag it from either button. It dims as one, too.
+- Collapsing the toolbar puts the pill back where it was before you expanded it, unless you moved the toolbar in between. A toolbar parked at the right edge collapses into a pill at the right edge.
+- **One-row toolbar on iPhone:** on screens up to 500 px wide, the toolbar is a single row (about 330 × 46 px) that never wraps, instead of two uneven rows. **Slow / Normal / Fast** are at the top of the **`⋯`** popover there, the vertical layout is shorter, and the mini pill is 46 × 78 px. On wider screens (iPad, desktop) nothing changes.
+- While you press a toolbar button, the page stands still and then eases back in. Holding **`-`** / **`+`** and scrubbing the speed label still scroll, so you can see the new speed.
+- The progress indicator that isn't visible is no longer updated, and the ring is only redrawn when it moves by half a pixel or more.
+- **Tests:** `npm run verify` now covers the mini pill, Apple Pencil input at `2.0x`, `5.0x`, and `10.0x`, and the toolbar's style on iPhone and iPad screen sizes, for all three files.
+
+### Fixed
+
+- **Apple Pencil taps on the collapsed toolbar were lost at `2.0x` and faster.** While the page scrolls, Safari's pointer positions can be off by the last frames' scrolling. At `2.0x` that is about 7 px per frame, just over the 6 px drag threshold, so a tap was taken for a drag and ignored. Scrolling now stops the moment the UI is pressed, that offset no longer counts as movement, and the Apple Pencil has its own 12 px drag threshold.
+- A quick Apple Pencil tap that Safari cancels (`pointercancel`) without any movement still counts as a tap. Drags, long presses, and lifting the pencil away from the button never do.
+- An Apple Pencil tap could reach a second button when expanding or collapsing put a new one under the pencil. Its late click is now ignored on every button.
+- A tap within 0.4 seconds after dragging the toolbar was ignored.
+
 ## [2.1.0] - 2026-12-23
 
 ### Added
@@ -74,6 +93,7 @@ First release published in this repository: the Apple Shortcut source ([`auto-sc
 
 Versions before 1.1 predate this repository's history and are not recorded here.
 
-[2.1.0]: https://github.com/nexxus61/safari-auto-scroll/compare/8cf0b1a...main
+[2.1.1]: https://github.com/nexxus61/safari-auto-scroll/compare/a04a4b4...main
+[2.1.0]: https://github.com/nexxus61/safari-auto-scroll/compare/8cf0b1a...a04a4b4
 [2.0.0]: https://github.com/nexxus61/safari-auto-scroll/compare/1d9a96b...8cf0b1a
 [1.1]: https://github.com/nexxus61/safari-auto-scroll/tree/1d9a96b

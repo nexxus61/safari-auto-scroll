@@ -1,6 +1,6 @@
 # Privacy Policy
 
-**Auto-Scroll for Safari**, version 2.1.0. Effective date: **December 23, 2026**.
+**Auto-Scroll for Safari**, version 2.1.1. Effective date: **December 23, 2026**.
 
 This policy explains exactly what Auto-Scroll for Safari stores and which network requests it makes. It covers the three ways to run it: the core script (`auto-scroll.js` / `bookmarklet.js`), the Apple Shortcut on RoutineHub, and the Safari Userscript (`auto-scroll.user.js`).
 
@@ -29,8 +29,8 @@ The core script runs 100% locally in Safari, on the page you are reading. The Ap
   | --- | --- |
   | `v` | Format version of the record |
   | `speed`, `profile` | Scroll speed and the selected preset (Slow / Normal / Fast) |
-  | `x`, `y` | Toolbar position on screen |
-  | `collapsed` | Whether the toolbar is collapsed into the floating button |
+  | `x`, `y` | Position of the toolbar (or mini pill) on screen |
+  | `collapsed` | Whether the toolbar is collapsed into the mini pill |
   | `layout` | Horizontal, vertical, or automatic layout |
   | `autoOpen` | Auto-Open switch for the site, used by the Userscript |
   | `autoNext` | Auto-Next switch for the site (added in v2.1.0; off by default) |
@@ -56,7 +56,7 @@ The Shortcut ([routinehub.co/shortcut/27329](https://routinehub.co/shortcut/2732
 
   `https://routinehub.co/api/v1/shortcuts/27329/versions/latest`
 
-  If the latest version reported by RoutineHub differs from `2.1.0`, the Shortcut shows the release notes and an **Install Update** option. That option opens `https://routinehub.co/download/[id]` only if you tap it, where `[id]` is the download ID returned by RoutineHub.
+  If the latest version reported by RoutineHub differs from `2.1.1`, the Shortcut shows the release notes and an **Install Update** option. That option opens `https://routinehub.co/download/[id]` only if you tap it, where `[id]` is the download ID returned by RoutineHub.
 - **Nothing about you is sent.** The request contains no personal information, browsing history, page URLs, page content, settings, or device identifiers. Its URL is the same for every user. Like any HTTP request, it reaches RoutineHub's servers with standard network information, such as your IP address and the Shortcuts app's default user-agent string. **RoutineHub's own privacy policy** applies to how RoutineHub handles that request.
 - **You stay in control.** You can open the Shortcut in the **Shortcuts** app at any time to inspect the update-check actions, or remove them. The toolbar works the same without them.
 

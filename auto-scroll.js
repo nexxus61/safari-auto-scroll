@@ -5,11 +5,11 @@
   // 'manual': started by the Apple Shortcut or the bookmarklet. Toggles the toolbar open/closed (v1.1 behavior).
   // 'auto'  : started by the userscript (auto-open). Never closes an open toolbar and never calls completion(),
   //           starts paused (unless Auto-Next just brought the reader here, see AUTO-RESUME), and opens as a dimmed
-  //           collapsed button (Silent Start) until the site is customized.
+  //           collapsed mini pill (Silent Start) until the site is customized.
   // scripts/build.mjs rewrites this exact line for auto-scroll.user.js, so keep it on a single line.
   const LAUNCH_MODE = 'manual';
 
-  const VERSION = '2.1.0'; // Same as package.json (checked by `npm run verify`)
+  const VERSION = '2.1.1'; // Same as package.json (checked by `npm run verify`)
   const INSTANCE_KEY = '__mwAutoScrollInstance__';
   const HOST_TAG = 'mw-autoscroll-host';
   const DESTROY_EVENT = 'mwautoscroll:destroy';
@@ -70,6 +70,11 @@
     const TAP_MOVE_TOLERANCE = 10;
     const TAP_MAX_HOLD_MS = 500;
     const DRAG_THRESHOLD = 6;
+    const PEN_DRAG_THRESHOLD = 12;         // Apple Pencil reports every tremble (120 / 240 Hz): allow more before it is a drag
+    const PEN_HIT_SLOP = 14;               // Lifting the pencil this far outside its button still counts as a tap
+    const PEN_CANCEL_TAP_MS = 400;         // An unmoved pencil press that Safari cancels this early still counts as a tap
+    const PRESS_DRIFT_MS = 50;             // Pointer positions lag this far (about 3 frames) behind a scrolling page...
+    const PRESS_SETTLE_MS = 100;           // ...and catch up this soon after a press stops it (see movedAway)
     const IDLE_MS = 3500;
     const EDGE = 8;
     const BOTTOM_TOLERANCE = 2;
@@ -87,7 +92,8 @@
     const SCRUB_PX_PER_STEP = 15;          // Scrub distance per 0.1x step
     const PROG_EASE_MS = 200;              // Lazy-load growth: time constant for easing the progress back
     const PROG_MAX_DT = 50;                // ...and the most time one progress update may ease over
-    const RING_LEN = 2 * Math.PI * 23;     // Circumference of the collapsed button's progress ring (r = 23)
+    const RING_LEN = 2 * Math.PI * 22;     // Circumference of the mini pill's progress ring (r = 22)
+    const RING_STEPS = 276;                // The ring moves in steps of half a pixel (one device pixel on a 2x screen)
     const STATUS_MS = 1500;                // How long "Auto On" / "Auto Off" replaces the speed label
     const LONG_PRESS_MS = 650;             // Hold the close button this long to turn auto-open off
     const CLOSE_CONFIRM_MS = 650;          // ...then "Auto Off" shows this long before the toolbar closes
@@ -172,7 +178,8 @@
 }
 .wrap.dragging .grip { cursor: grabbing; }
 .sep { flex: none; width: 1px; height: 22px; margin: 0 2px; background: rgba(255, 255, 255, .16); }
-svg { display: block; pointer-events: none; }
+svg, svg * { pointer-events: none; }
+svg { display: block; }
 button {
   -webkit-appearance: none; appearance: none;
   flex: none; margin: 0; padding: 0 10px;
@@ -229,22 +236,6 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 .speed.scrubbing { background: rgba(255, 255, 255, .18); }
 .wrap.scrubbing { opacity: 1; transition: none; }
 .close:active { background: rgba(255, 69, 58, .65); }
-.fab {
-  display: none;
-  width: 50px; height: 50px; min-width: 50px; padding: 0;
-  border-radius: 50%;
-  background: rgba(24, 24, 28, .62);
-  -webkit-backdrop-filter: blur(20px) saturate(170%);
-  backdrop-filter: blur(20px) saturate(170%);
-  border: 1px solid rgba(255, 255, 255, .16);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, .35);
-  color: rgba(255, 255, 255, .92);
-  position: relative;
-}
-.wrap.collapsed .fab { display: inline-flex; }
-.wrap.is-playing .fab { color: #30d158; box-shadow: 0 0 0 2.5px #30d158, 0 8px 24px rgba(0, 0, 0, .35); }
-.fab:active { transform: scale(.92); }
-
 /* ---- Vertical layout ---- */
 .wrap.is-vertical .bar {
   flex-direction: column;
@@ -285,10 +276,37 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 .wrap.is-vertical .prog { box-shadow: inset 2px 0 rgba(255, 255, 255, .07); }
 .wrap.is-vertical .ph { display: none; }
 .wrap.is-vertical .pv { display: block; }
-.ring { position: absolute; left: -1px; top: -1px; transform: rotate(-90deg); }
+
+/* ---- Collapsed: one frosted-glass mini pill, vertical in both layouts. Play / Pause with the progress ring on
+   top, Expand below. The buttons touch each other and follow the pill's shape, so it has no dead spots. ---- */
+.mini {
+  display: none; position: relative;
+  flex-direction: column;
+  width: 52px;
+  border-radius: 999px;
+  background: rgba(24, 24, 28, .62);
+  -webkit-backdrop-filter: blur(20px) saturate(170%);
+  backdrop-filter: blur(20px) saturate(170%);
+  border: 1px solid rgba(255, 255, 255, .16);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .35), inset 0 1px 0 rgba(255, 255, 255, .08);
+  touch-action: none;
+  transition: border-color .25s ease;
+}
+.wrap.collapsed .mini { display: flex; }
+.mini button { width: 50px; min-width: 0; padding: 0; background: transparent; touch-action: none; }
+.mini button:active { transform: none; background: rgba(255, 255, 255, .12); }
+.wrap.dragging .mini button { background: transparent; cursor: grabbing; }
+.mini .mini-play { position: relative; height: 50px; border-radius: 25px 25px 0 0; }
+.mini .mini-expand { height: 34px; padding-bottom: 4px; border-radius: 0 0 25px 25px; color: rgba(255, 255, 255, .72); }
+/* Three classes: also overrides the vertical layout's .sep */
+.wrap .mini .sep { position: absolute; left: 12px; top: 50px; width: 26px; height: 1px; margin: 0; pointer-events: none; }
+.wrap.is-playing .mini { border-color: rgba(48, 209, 88, .5); }
+.wrap.is-playing .mini-play { color: #30d158; }
+.ring { position: absolute; left: 0; top: 0; transform: rotate(-90deg); }
 .ring circle { fill: none; stroke-width: 2; }
 .rt { stroke: rgba(255, 255, 255, .12); }
 .ra { stroke: rgba(255, 255, 255, .8); transition: stroke-dashoffset .35s ease-out; }
+.wrap.is-playing .ra { stroke: #30d158; }
 
 /* ---- Settings popover and countdown toast: siblings of the toolbar, so they never change its size and are
    never dimmed with it. left / top are set by the script. When closed they stay hit-testable for a moment
@@ -334,6 +352,42 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 .now { padding: 0 14px; background: #0a84ff; font-weight: 600; }
 .now:active { background: #3d9bff; }
 .cancel { min-width: 36px; padding: 0; }
+
+/* ---- Compact mode: narrow screens only (iPhone in portrait). The presets move from the bar into the popover, so
+   the bar stays one row that never wraps (329 x 46 px; on 320 px wide screens its buttons shrink a little), and the
+   mini pill is slightly smaller. Wider screens (iPad, desktop) use nothing from here. ---- */
+.pop-speed { display: none; }
+@media (max-width: 500px) {
+  .bar { flex-wrap: nowrap; gap: 3px; padding: 4px; }
+  .bar .seg, .bar .seg + .sep { display: none; }
+  .bar button { width: 34px; min-width: 0; height: 36px; padding: 0; }
+  .bar .play { width: 44px; }
+  .wrap:not(.is-vertical) .bar > :not(.sep) { flex-shrink: 1; }
+  .grip { width: 18px; height: 36px; }
+  /* Fixed width: a longer text ("10.0x", "Auto Off") never resizes the bar */
+  .speed { width: 50px; min-width: 0; }
+  .wrap .speed.msg { font-size: 11px; }
+  .wrap.is-vertical .bar button { width: 42px; }
+  .wrap.is-vertical .grip { width: 42px; height: 14px; }
+  .wrap.is-vertical .speed { width: 42px; }
+  .wrap.is-vertical .speed.msg { font-size: 10px; }
+
+  .pop-speed { display: block; margin: 3px 5px 4px; padding-bottom: 8px; border-bottom: 1px solid rgba(255, 255, 255, .12); }
+  .pop-speed button { flex: 1 1 0; height: 36px; }
+
+  .mini { width: 46px; }
+  .mini button { width: 44px; }
+  .mini .mini-play { height: 44px; border-radius: 22px 22px 0 0; }
+  .mini .mini-expand { height: 32px; border-radius: 0 0 22px 22px; }
+  .wrap .mini .sep { left: 10px; top: 44px; width: 24px; }
+  .mini .ring { width: 44px; height: 44px; }
+  .mini .i-play, .mini .i-pause { width: 20px; height: 20px; }
+}
+/* Also short: a lower popover, so it always has room beside the More button and never covers it */
+@media (max-width: 500px) and (max-height: 520px) {
+  .pop-title { display: none; }
+  .opt { height: 40px; }
+}
 `;
 
     const STROKE = { fill: 'none', stroke: 'currentColor', 'stroke-width': '2.2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' };
@@ -352,6 +406,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
         ['circle', { cx: '12', cy: '16.5', r: '1.2', fill: 'currentColor' }]
       ],
       collapse: [['path', Object.assign({ d: 'M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5' }, STROKE)]],
+      expand: [['path', Object.assign({ d: 'M14 4h6v6M20 4l-6.5 6.5M10 20H4v-6M4 20l6.5-6.5' }, STROKE)]],
       close: [['path', Object.assign({ d: 'M6.5 6.5l11 11M17.5 6.5l-11 11' }, STROKE)]],
       pin: [['path', Object.assign({ d: 'M8 3.5h8M9.5 3.5V9l-3 4.5h11l-3-4.5V3.5M12 13.5V21' }, STROKE)]],
       next: [['path', Object.assign({ d: 'M5 5.5l9 6.5-9 6.5zM18.5 5.5v13' }, STROKE)]],
@@ -378,15 +433,16 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     const actions = new Map();
     const stepDirs = new Map(); // + / - button -> +1 / -1 (hold-to-repeat)
 
-    let host = null, root = null, wrap = null, btnPlay = null, btnMore = null, btnClose = null, fab = null, speedLabel = null;
+    let host = null, root = null, wrap = null, btnPlay = null, btnMore = null, btnClose = null, speedLabel = null;
+    let miniPlay = null, miniExpand = null; // The two halves of the collapsed mini pill
     let progEl = null, ringArc = null, bar = null;
     let pop = null, optOpen = null, optNext = null, optLayout = null, popOpen = false; // Settings popover
     let toast = null, toastText = null, btnNow = null;                                 // Countdown toast
     const profileButtons = [];
 
     const state = loadSettings();
-    // Silent Start: an auto launch on a site the user has not customized opens as a dimmed collapsed
-    // button. Only the in-memory state changes; nothing is saved until the user interacts.
+    // Silent Start: an auto launch on a site the user has not customized opens as a dimmed mini pill
+    // (collapsed). Only the in-memory state changes; nothing is saved until the user interacts.
     const silent = LAUNCH === 'auto' && !state.hasCustomized;
     if (silent) state.collapsed = true;
     let playing = false;
@@ -397,8 +453,11 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     let touching = false, cooldownUntil = 0, wasBlocked = false;
     let bottomSince = 0, stuckSince = 0;
     let tap = null, lastTap = null;
-    let drag = null, suppressClickUntil = 0;
-    let penPress = null, penFiredBtn = null, penFiredAt = 0;
+    let uiPointerId = null;            // The pointer pressing the UI: frame() holds the page still until it is released
+    let press = null;                  // ...and its press, while it can become a drag or an Apple Pencil tap
+    let suppressClickUntil = 0;
+    let penFiredBtn = null, penFiredAt = 0;
+    let pillSpot = null;               // Where the mini pill was when it was expanded, and where that put the toolbar
     let hold = null, holdBlock = null; // Hold-to-repeat on + / -, and the release click it swallows
     let scrub = null;                  // Speed scrubbing on the speed label
     let idleTimer = 0, resizeTimer = 0, orientTimer = 0, labelTimer = 0, navTimer = 0, closeConfirm = 0;
@@ -407,9 +466,9 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     let lastPath = curPath();          // SPA navigation: only a pathname change counts (not #hash / ?query)
     const histHooks = [];              // Our history.pushState / replaceState wrappers
     let wakeLock = null, wakePending = false;
-    // Reading progress: progShown = displayed ratio, progKey = last value written to the DOM (x1000),
+    // Reading progress: progShown = displayed ratio, progKey / ringKey = last step written to the bar / the ring,
     // progEasing = easing back after lazy-loaded content made the page taller, progSnap = next update shows the raw ratio
-    let progShown = 0, progTop = 0, progMax = 0, progTs = 0, progKey = -1, progEasing = false, progSnap = true;
+    let progShown = 0, progTop = 0, progMax = 0, progTs = 0, progKey = -1, ringKey = -1, progEasing = false, progSnap = true;
     let progRaf = 0, scrollEl = null;   // Pending progress frame; container whose scroll listener is attached
     let upNext = null;                  // Auto-Next countdown: { left, top, height, timer } while the toast is up
     let resumeTimer = 0, resumeBy = 0;  // Pending Auto-Resume (settle delay), and when to stop waiting for content
@@ -623,8 +682,9 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
         e.preventDefault();
         e.stopPropagation();
         const btn = e.currentTarget;
-        // If Apple Pencil already fired this action, ignore the click that follows (prevents double firing)
-        if (penFiredBtn && btn === penFiredBtn && now() - penFiredAt < PEN_DEDUPE_MS) {
+        // If Apple Pencil already fired an action, ignore the click that follows (prevents double firing). It may
+        // even land on another button: expanding or collapsing puts new buttons under the pencil.
+        if (penFiredBtn && now() - penFiredAt < PEN_DEDUPE_MS) {
           penFiredBtn = null;
           return;
         }
@@ -700,15 +760,6 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       btnPlay.appendChild(icon(SHAPE.pause, 18, 'i-pause'));
       bindAction(btnPlay, togglePlay);
 
-      const seg = el('div', 'seg');
-      PROFILES.forEach((p) => {
-        const b = el('button', 'prof', { type: 'button', 'aria-label': p.label + ' (' + p.value.toFixed(1) + 'x)' });
-        b.textContent = p.label;
-        bindAction(b, () => setSpeed(p.value));
-        profileButtons.push({ btn: b, profile: p });
-        seg.appendChild(b);
-      });
-
       const btnMinus = el('button', 'step', { type: 'button', 'aria-label': 'Decrease speed' });
       btnMinus.appendChild(icon(SHAPE.minus, 18));
       bindAction(btnMinus, () => setSpeed(state.speed - SPEED_STEP));
@@ -734,33 +785,40 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       btnClose.appendChild(icon(SHAPE.close, 18));
       bindAction(btnClose, () => destroy());
 
-      fab = el('button', 'fab', { type: 'button', 'aria-label': 'Expand controls' });
-      fab.appendChild(icon(SHAPE.play, 22, 'i-play'));
-      fab.appendChild(icon(SHAPE.pause, 22, 'i-pause'));
+      // Collapsed: a mini pill with two buttons. Both also drag the pill (see onPointerDown).
+      const mini = el('div', 'mini');
+      miniPlay = el('button', 'mini-play', { type: 'button', 'aria-label': 'Play' });
+      miniPlay.append(icon(SHAPE.play, 22, 'i-play'), icon(SHAPE.pause, 22, 'i-pause'));
       // Progress ring: a track and an arc that starts at 12 o'clock (stroke-dashoffset is set by renderProgress)
       const ring = icon([
-        ['circle', { class: 'rt', cx: '25', cy: '25', r: '23' }],
-        ['circle', { class: 'ra', cx: '25', cy: '25', r: '23', 'stroke-dasharray': RING_LEN.toFixed(2) + ' 200' }]
+        ['circle', { class: 'rt', cx: '25', cy: '25', r: '22' }],
+        ['circle', { class: 'ra', cx: '25', cy: '25', r: '22', 'stroke-dasharray': RING_LEN.toFixed(2) + ' 200' }]
       ], 50, 'ring', '0 0 50 50');
       ringArc = ring.childNodes[1];
-      fab.appendChild(ring);
-      bindAction(fab, () => setCollapsed(false));
+      miniPlay.appendChild(ring);
+      bindAction(miniPlay, togglePlay);
+      miniExpand = el('button', 'mini-expand', { type: 'button', 'aria-label': 'Expand controls' });
+      miniExpand.appendChild(icon(SHAPE.expand, 15));
+      bindAction(miniExpand, () => setCollapsed(false));
+      mini.append(miniPlay, miniExpand, sep());
 
       // Thin progress bar along the toolbar's bottom edge (left edge in the vertical layout)
       progEl = el('div', 'prog', { 'aria-hidden': 'true' });
       progEl.append(el('div', 'pf ph'), el('div', 'pf pv'));
 
-      bar.append(grip, btnPlay, sep(), seg, sep(), btnMinus, speedLabel, btnPlus, sep(), btnMore, btnCollapse, btnClose);
-      wrap.append(bar, progEl, fab);
+      bar.append(grip, btnPlay, sep(), presets(), sep(), btnMinus, speedLabel, btnPlus, sep(), btnMore, btnCollapse, btnClose);
+      wrap.append(bar, progEl, mini);
 
-      // Settings popover: the per-site switches
+      // Settings popover: the speed presets (compact mode only, where the bar has no room for them) and the per-site switches
       pop = el('div', 'pop', { role: 'group', 'aria-label': 'Settings for this site' });
       const title = el('div', 'pop-title', { 'aria-hidden': 'true' });
       title.textContent = 'Settings for this site';
       optOpen = option('Auto-Open', 'Open on every visit', SHAPE.pin, () => setAutoOpen(!state.autoOpen));
       optNext = option('Auto-Next', 'Next chapter at page end', SHAPE.next, () => setAutoNext(!state.autoNext));
       optLayout = option('Vertical Layout', 'Stack the toolbar', SHAPE.layout, toggleLayout);
-      pop.append(title, optOpen, optNext, optLayout);
+      const popSpeed = el('div', 'pop-speed', { role: 'group', 'aria-label': 'Speed' });
+      popSpeed.appendChild(presets());
+      pop.append(popSpeed, title, optOpen, optNext, optLayout);
 
       // Countdown toast (Auto-Next)
       toast = el('div', 'toast', { role: 'group', 'aria-label': 'Next chapter' });
@@ -776,6 +834,19 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       root.append(wrap, pop, toast);
 
       (document.documentElement || document.body).appendChild(host);
+    }
+
+    // Slow / Normal / Fast. The bar and the popover have one row each; the stylesheet shows only one of them.
+    function presets() {
+      const seg = el('div', 'seg');
+      PROFILES.forEach((p) => {
+        const b = el('button', 'prof', { type: 'button', 'aria-label': p.label + ' (' + p.value.toFixed(1) + 'x)' });
+        b.textContent = p.label;
+        bindAction(b, () => setSpeed(p.value));
+        profileButtons.push({ btn: b, profile: p });
+        seg.appendChild(b);
+      });
+      return seg;
     }
 
     // One row of the settings popover: icon, name + hint, switch
@@ -815,9 +886,10 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       if (!wrap) return;
       wrap.classList.toggle('is-playing', playing);
       wrap.classList.toggle('collapsed', !!state.collapsed);
-      btnPlay.setAttribute('aria-label', playing ? 'Pause' : 'Play');
-      btnPlay.setAttribute('aria-pressed', playing ? 'true' : 'false');
-      fab.setAttribute('aria-label', (playing ? 'Playing' : 'Paused') + ', Expand controls');
+      [btnPlay, miniPlay].forEach((b) => {
+        b.setAttribute('aria-label', playing ? 'Pause' : 'Play');
+        b.setAttribute('aria-pressed', playing ? 'true' : 'false');
+      });
       profileButtons.forEach(({ btn, profile }) => {
         const active = state.profile === profile.key;
         btn.classList.toggle('active', active);
@@ -834,7 +906,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       idleTimer = cancel(idleTimer);
       idleTimer = later(() => {
         idleTimer = 0;
-        if (!drag && !hold && !scrub && !popOpen && wrap) wrap.classList.add('dim'); // Closing the popover calls wake()
+        if (!press && !hold && !scrub && !popOpen && wrap) wrap.classList.add('dim'); // Closing the popover calls wake()
       }, IDLE_MS);
     }
 
@@ -907,12 +979,26 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       closeConfirm = later(destroy, CLOSE_CONFIRM_MS);
     }
 
+    // Swaps the toolbar and the mini pill in place. A pill parked at the edge is pushed inwards by the wider toolbar,
+    // so collapsing again puts it back, unless the toolbar was moved meanwhile. Else the right margin is kept.
     function setCollapsed(c) {
       setPopover(false);
+      const box = wrap.getBoundingClientRect();
+      const atRight = box.right >= viewportSize().w - EDGE - 1;
+      const { x, y } = state;
+      const back = c && pillSpot && pillSpot.toX === x && pillSpot.toY === y ? pillSpot : null;
       state.collapsed = !!c;
       updateUI();
+      renderProgress(progShown); // Only the indicator on screen is kept up to date
       updateOrientation(); // The expanded bar may not fit vertically any more
+      if (back) {
+        state.x = back.x;
+        state.y = back.y;
+      } else if (atRight) {
+        state.x = box.right - measure().w;
+      }
       clampAndApply();
+      pillSpot = c ? null : { x, y, toX: state.x, toY: state.y };
       saveSettings();
       scheduleProgress();
       wake();
@@ -939,7 +1025,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       const was = wrap.classList.contains('is-vertical');
       wrap.classList.toggle('is-vertical', vertical);
       // A vertical bar taller than the screen (small phone, phone in landscape) would hide its last buttons:
-      // show the horizontal bar, which wraps to fit, until there is room again. The saved choice is kept.
+      // show the horizontal bar, which wraps to fit (compact: one row), until there is room again. The saved choice is kept.
       if (vertical && !state.collapsed && bar.scrollHeight > viewportSize().h - 2 * EDGE) {
         vertical = false;
         wrap.classList.remove('is-vertical');
@@ -1095,39 +1181,60 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       wake();
       syncPage();
       if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const pen = e.pointerType === 'pen';
       const t = e.target;
       const btn = t && t.closest ? t.closest('button') : null;
       const onToolbar = e.currentTarget === wrap;
       takeOver(btn);
       if (onToolbar && btn !== btnMore) setPopover(false); // The More button toggles it itself
-      holdBlock = null; // A new press starts a new interaction
+      // A new press starts a new interaction (a second finger ends the first one's press)
+      endPress();
+      holdBlock = null;
+      suppressClickUntil = 0;
+      if (e.pointerType === 'touch') penFiredBtn = null; // The pencil's own click never follows a finger press
 
       // Apple Pencil: track button presses ourselves (click is unreliable with the pencil in Safari)
-      if (e.pointerType === 'pen' && btn && actions.has(btn)) {
-        penPress = { id: e.pointerId, btn, x: e.clientX, y: e.clientY, moved: false };
-        if (btn !== fab) {
-          try { btn.setPointerCapture(e.pointerId); } catch (_) {}
-        }
+      const penBtn = pen && btn && actions.has(btn) ? btn : null;
+      // The toolbar moves from anywhere but its buttons and the speed label (which scrubs the speed). The mini pill
+      // moves from anywhere, so there one press is a possible tap and a possible drag at once.
+      const canDrag = onToolbar && (btn ? btn === miniPlay || btn === miniExpand : !isSpeedLabel(t));
+      if (penBtn || canDrag) {
+        const drift = playing && !wasBlocked && e.pointerType !== 'mouse' ? currentVelocity(now()) * PRESS_DRIFT_MS / 1000 : 0;
+        press = {
+          id: e.pointerId, btn: penBtn, drag: canDrag, moved: false,
+          x: e.clientX, y: e.clientY, downY: e.clientY, lastX: e.clientX, lastY: e.clientY,
+          ox: state.x, oy: state.y, t: now(),
+          slop: pen ? PEN_DRAG_THRESHOLD : DRAG_THRESHOLD, drift, reach: PEN_HIT_SLOP + drift / 2
+        };
+        // The one place that captures this pointer. The browser releases it by itself on pointerup / pointercancel.
+        try { (penBtn || t).setPointerCapture(e.pointerId); } catch (_) {}
       }
+      uiPointerId = e.pointerId; // From here on frame() does not scroll
 
-      if (!onToolbar) return; // The popover and the toast only have buttons: nothing to drag, hold or scrub
+      if (!onToolbar) return; // The popover and the toast only have buttons: nothing to hold or scrub
       if (btn && stepDirs.has(btn)) startHold(e, btn, stepDirs.get(btn));
-      if (btn && btn === btnClose) startCloseHold(e);
-      if (btn && btn !== fab) return; // No dragging from buttons (except the collapsed icon)
-      if (isSpeedLabel(t)) {
-        startScrub(e); // The speed label scrubs the speed: it never moves the toolbar
-        return;
+      else if (btn && btn === btnClose) startCloseHold(e);
+      else if (isSpeedLabel(t)) startScrub(e);
+    }
+
+    // Has the pointer at x, y really left the spot where it went down? While the page scrolls, iPadOS can report positions
+    // that are off by the last frames' scrolling, and the press stops the page: a pointer that keeps still then seems to
+    // jump up or down by up to `drift` px (one frame is 6.9 px at 2.0x, 34 px at 10.0x). That jump moves the starting
+    // point (p.y) along instead of counting as movement: the first one always, more only until the page has settled.
+    // Trembling around the original point (p.downY) never counts.
+    function movedAway(p, x, y) {
+      const far = (y0) => Math.hypot(x - p.x, y - y0) > p.slop;
+      const settled = now() - p.t >= PRESS_SETTLE_MS;
+      if (p.drift && Math.abs(x - p.x) <= p.slop && (p.y === p.downY || (!settled && far(p.y)))) {
+        const jump = Math.min(p.drift, Math.max(-p.drift, y - p.y));
+        p.y += jump;
+        p.drift -= Math.abs(jump);
       }
-      drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: state.x, oy: state.y, moved: false, el: t };
-      try { if (t && t.setPointerCapture) t.setPointerCapture(e.pointerId); } catch (_) {}
+      if (settled) p.drift = 0;
+      return far(p.y) && far(p.downY);
     }
 
     function onPointerMove(e) {
-      if (penPress && e.pointerId === penPress.id && !penPress.moved &&
-          Math.hypot(e.clientX - penPress.x, e.clientY - penPress.y) > DRAG_THRESHOLD) {
-        penPress.moved = true;
-      }
-
       if (hold && e.pointerId === hold.id) onHoldMove(e);
       // Moving off before the long press fires drops it; the release then behaves like v1.1
       if (closeHold && e.pointerId === closeHold.id &&
@@ -1139,29 +1246,63 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
         return;
       }
 
-      if (!drag || e.pointerId !== drag.id) return;
-      const dx = e.clientX - drag.sx;
-      const dy = e.clientY - drag.sy;
-      if (!drag.moved) {
-        if (Math.hypot(dx, dy) <= DRAG_THRESHOLD) return;
-        drag.moved = true;
-        wrap.classList.add('dragging');
-        wrap.classList.remove('dim');
+      const p = press;
+      if (!p || e.pointerId !== p.id) return;
+      p.lastX = e.clientX;
+      p.lastY = e.clientY;
+      if (!p.moved) {
+        if (!movedAway(p, e.clientX, e.clientY)) return;
+        p.moved = true;
+        if (p.drag) {
+          wrap.classList.add('dragging');
+          wrap.classList.remove('dim');
+        }
       }
-      const p = clampPos(drag.ox + dx, drag.oy + dy);
-      state.x = p.x;
-      state.y = p.y;
+      if (!p.drag) return;
+      const pos = clampPos(p.ox + e.clientX - p.x, p.oy + e.clientY - p.y);
+      state.x = pos.x;
+      state.y = pos.y;
       applyPos();
       if (e.cancelable) e.preventDefault();
     }
 
-    function onPointerEnd(e) {
-      if (!drag || e.pointerId !== drag.id) return;
-      const moved = drag.moved;
-      try { if (drag.el && drag.el.releasePointerCapture) drag.el.releasePointerCapture(drag.id); } catch (_) {}
-      drag = null;
+    // pointerup / pointercancel. onControlEnd ran before (window, capture), so the page is already free to scroll
+    // again when a pencil tap runs its action.
+    function onPressEnd(e) {
+      const p = press;
+      if (!p || e.pointerId !== p.id) return;
+      const tapped = isPenTap(p, e);
+      endPress();
+      if (tapped) firePenAction(p.btn);
+    }
+
+    // Did this press end as an Apple Pencil tap on its button? Never after a drag, or far away from the button.
+    // Safari may cancel a quick press while the page is still coming to a stop: if nothing moved, that is a tap too.
+    function isPenTap(p, e) {
+      if (!p.btn || p.moved) return false;
+      let x = e.clientX;
+      let y = e.clientY;
+      if (e.type === 'pointercancel') {
+        if (now() - p.t > PEN_CANCEL_TAP_MS) return false;
+        if (!x && !y) { // The browser may leave the position out (0, 0)
+          x = p.lastX;
+          y = p.lastY;
+        }
+      }
+      if (movedAway(p, x, y)) return false;
+      // Up and down, a position that is off by the scrolling (see movedAway) may lie further outside
+      const r = p.btn.getBoundingClientRect();
+      return x >= r.left - PEN_HIT_SLOP && x <= r.right + PEN_HIT_SLOP &&
+             y >= r.top - p.reach && y <= r.bottom + p.reach;
+    }
+
+    // Forgets the press without tapping anything. A drag ends where it is and is saved.
+    function endPress() {
+      const p = press;
+      if (!p) return;
+      press = null;
       wrap.classList.remove('dragging');
-      if (moved) {
+      if (p.drag && p.moved) {
         suppressClickUntil = now() + 400; // Prevent an accidental click right after a drag
         clampAndApply();
         saveSettings();
@@ -1169,27 +1310,17 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       wake();
     }
 
-    function onPenUp(e) {
-      if (!penPress || e.pointerId !== penPress.id) return;
-      const p = penPress;
-      penPress = null;
-      try { p.btn.releasePointerCapture(e.pointerId); } catch (_) {}
-      if (p.moved || destroyed) return;
-      const r = p.btn.getBoundingClientRect();
-      const inside = e.clientX >= r.left - 8 && e.clientX <= r.right + 8 &&
-                     e.clientY >= r.top - 8 && e.clientY <= r.bottom + 8;
-      if (!inside) return;
-      firePenAction(p.btn);
+    // The release may never arrive (page hidden, window lost focus): the page must not stay frozen
+    function dropPress() {
+      uiPointerId = null;
+      endPress();
     }
 
-    function onPenCancel(e) {
-      if (penPress && e.pointerId === penPress.id) penPress = null;
-    }
-
-    // Ends a hold, a close long press or a scrub on pointerup / pointercancel / lostpointercapture. It is
-    // bound on window (capture) as well as on the toolbar, so a release outside the toolbar also stops it at once.
+    // Ends the scroll freeze, a hold, a close long press or a scrub on pointerup / pointercancel / lostpointercapture.
+    // It is bound on window (capture) as well as on the toolbar, so a release outside the toolbar also stops it at once.
     function onControlEnd(e) {
       const released = e.type !== 'lostpointercapture';
+      if (released && e.pointerId === uiPointerId) uiPointerId = null; // First: a tap action may start scrolling
       if (hold && e.pointerId === hold.id) stopHold(true, released);
       if (closeHold && e.pointerId === closeHold.id) stopCloseHold();
       // A hold that ended while the pointer was still down: its release click is due from now on
@@ -1209,7 +1340,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
         id: e.pointerId, btn, dir, x: e.clientX, y: e.clientY, mouse: e.pointerType === 'mouse',
         t0: now(), timer: 0, steps: 0, startSpeed: state.speed
       };
-      // Touch and pen are captured implicitly (and the pencil by penPress). A mouse is captured here,
+      // Touch and pen are captured implicitly (and the pencil by its press). A mouse is captured here,
       // so its pointerup still reaches the toolbar when it is released off the button.
       if (hold.mouse) {
         try { btn.setPointerCapture(e.pointerId); } catch (_) {}
@@ -1228,6 +1359,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       if (!h || destroyed) return;
       h.timer = 0;
       h.steps++;
+      uiPointerId = null; // The page scrolls on, to show the changing speed
       const next = clampSpeed(state.speed + h.dir * SPEED_STEP);
       if (next !== state.speed) {
         setSpeed(next, false); // Saved once when the hold ends
@@ -1294,6 +1426,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       if (!s.active) {
         if (Math.abs(d) <= SCRUB_DEADZONE) return;
         s.active = true;
+        uiPointerId = null; // The page scrolls on, to show the changing speed
         wrap.classList.add('scrubbing');
         speedLabel.classList.add('scrubbing');
         if (labelMsg) clearLabel(); // Scrubbing shows the live speed at once
@@ -1495,13 +1628,23 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       if (progEasing && !playing) scheduleProgress(); // Short, self-ending: stops once eased in
     }
 
-    // Writes the ratio to the bar (--p) and the ring (stroke-dashoffset), only when it changed by 0.1%
+    // Writes the ratio to the indicator on screen: the toolbar's bar (--p, in steps of 0.1%) or, while collapsed, the
+    // ring (stroke-dashoffset, RING_STEPS). A frame that does not move it by a full step writes nothing; the CSS
+    // transitions smooth out the steps.
     function renderProgress(v) {
-      const key = Math.round((v > 0 ? Math.min(v, 1) : 0) * 1000);
-      if (key === progKey || !progEl || !ringArc) return;
-      progKey = key;
-      progEl.style.setProperty('--p', String(key / 1000));
-      ringArc.style.setProperty('stroke-dashoffset', (RING_LEN * (1 - key / 1000)).toFixed(2) + 'px');
+      if (!progEl || !ringArc) return;
+      const p = v > 0 ? Math.min(v, 1) : 0;
+      if (state.collapsed) {
+        const key = Math.round(p * RING_STEPS);
+        if (key === ringKey) return;
+        ringKey = key;
+        ringArc.style.setProperty('stroke-dashoffset', (RING_LEN * (1 - key / RING_STEPS)).toFixed(2) + 'px');
+      } else {
+        const key = Math.round(p * 1000);
+        if (key === progKey) return;
+        progKey = key;
+        progEl.style.setProperty('--p', String(key / 1000));
+      }
     }
 
     // ================= SPA NAVIGATION =================
@@ -1961,7 +2104,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 
       checkTarget();
 
-      const blocked = touching || ts < cooldownUntil;
+      const blocked = touching || uiPointerId !== null || ts < cooldownUntil;
       if (blocked) {
         wasBlocked = true;
         accumulator = 0;
@@ -2069,6 +2212,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     // The user left (another tab, or away from this page): never navigate or start scrolling behind their back.
     // The Auto-Resume flag stays: this also runs while Auto-Next leaves for the next page.
     function onLeave() {
+      dropPress();
       stopCountdown();
       resumeTimer = cancel(resumeTimer);
       releaseWakeLock();
@@ -2203,17 +2347,15 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 
       on(node, 'pointerdown', onPointerDown);
       on(node, 'pointermove', onPointerMove);
-      // onControlEnd runs first, so a finished hold blocks the Apple Pencil release step (onPenUp)
+      // onControlEnd runs first, so a finished hold blocks the Apple Pencil release step (onPressEnd)
       on(node, 'pointerup', onControlEnd);
-      on(node, 'pointerup', onPointerEnd);
-      on(node, 'pointerup', onPenUp);
+      on(node, 'pointerup', onPressEnd);
       on(node, 'pointercancel', onControlEnd);
-      on(node, 'pointercancel', onPointerEnd);
-      on(node, 'pointercancel', onPenCancel);
+      on(node, 'pointercancel', onPressEnd);
       // touchmove is only blocked during an actual drag or scrub, so the pencil's micro-movements
       // don't cancel the tap and swallow the click (touch-action: none already prevents scrolling)
       on(node, 'touchmove', (e) => {
-        if (((drag && drag.moved) || (scrub && scrub.active)) && e.cancelable) e.preventDefault();
+        if (((press && press.drag && press.moved) || (scrub && scrub.active)) && e.cancelable) e.preventDefault();
         e.stopPropagation();
       }, { passive: false });
       on(node, 'contextmenu', (e) => {
@@ -2248,6 +2390,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 
       on(document, 'visibilitychange', onVisibility);
       on(window, 'pagehide', onLeave);
+      on(window, 'blur', dropPress);
 
       on(window, 'scroll', scheduleProgress, PASSIVE);
       on(window, 'resize', onResize);
@@ -2298,8 +2441,8 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 
       try { if (window[INSTANCE_KEY] === api) delete window[INSTANCE_KEY]; } catch (_) {}
 
-      drag = null;
-      penPress = null;
+      uiPointerId = null;
+      press = null;
       penFiredBtn = null;
       hold = null;
       holdBlock = null;
