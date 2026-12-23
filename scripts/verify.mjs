@@ -724,15 +724,103 @@ function assertNoBadValues(env) {
   }
 }
 
-// Rules of the toolbar stylesheet: selector -> declarations (whitespace collapsed)
+// The toolbar stylesheet as a list of rules in source order: { media, selectors, decls }. Works for the source and for
+// the minified CSS of the bookmarklet. `media` is the condition of the @media block around a rule, or null.
+function parseCss(text) {
+  const css = text.replace(/\/\*[\s\S]*?\*\//g, '');
+  const rules = [];
+  const tidy = (v) => v.trim().replace(/\s+/g, ' ');
+  (function block(from, to, media) {
+    let i = from;
+    while (i < to) {
+      const open = css.indexOf('{', i);
+      if (open === -1 || open >= to) break;
+      let close = open + 1;
+      for (let depth = 1; depth > 0; close++) {
+        assert(close < to, 'unbalanced braces in the stylesheet');
+        if (css[close] === '{') depth++;
+        if (css[close] === '}') depth--;
+      }
+      const head = tidy(css.slice(i, open));
+      if (head.startsWith('@media')) block(open + 1, close - 1, tidy(head.slice(6)));
+      else rules.push({ media, selectors: head.split(',').map(tidy), decls: tidy(css.slice(open + 1, close - 1)) });
+      i = close;
+    }
+  })(0, css.length, null);
+  return rules;
+}
+
+// Rules outside of @media blocks: selector -> declarations (whitespace collapsed)
 function cssRules(source) {
-  const css = /const CSS = `([^`]*)`;/.exec(source)[1].replace(/\/\*[\s\S]*?\*\//g, '');
   const rules = new Map();
-  for (const m of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-    const sel = m[1].trim().replace(/\s+/g, ' ');
-    rules.set(sel, (rules.get(sel) || '') + m[2].replace(/\s+/g, ' ') + ';');
+  for (const r of parseCss(/const CSS = `([^`]*)`;/.exec(source)[1])) {
+    if (r.media) continue;
+    const sel = r.selectors.join(', ');
+    rules.set(sel, (rules.get(sel) || '') + ' ' + r.decls + ';');
   }
   return rules;
+}
+
+// Does `sel` match `node`? Supports tags, classes, *, :not(.x) and the descendant, > and + combinators.
+// Anything else (:active, ::after, :host...) never matches: that is a state or a box the fake DOM does not have.
+const selectors = new Map(); // Parsed once: selector -> [combinator or { tag, classes, not }] (null = unsupported)
+function parseSelector(sel) {
+  if (!selectors.has(sel)) {
+    const parts = sel.replace(/\s*([>+])\s*/g, ' $1 ').split(' ').map((part) => {
+      if (part === '>' || part === '+') return part;
+      const m = /^(\*|[a-z][a-z0-9-]*)?((?:\.[\w-]+|:not\(\.[\w-]+\))*)$/.exec(part);
+      return m && {
+        tag: m[1] === '*' ? undefined : m[1],
+        not: [...m[2].matchAll(/:not\(\.([\w-]+)\)/g)].map((c) => c[1]),
+        classes: [...m[2].replace(/:not\([^)]*\)/g, '').matchAll(/\.([\w-]+)/g)].map((c) => c[1])
+      };
+    });
+    selectors.set(sel, parts.includes(null) ? null : parts);
+  }
+  return selectors.get(sel);
+}
+function matchesSelector(node, sel) {
+  const parts = parseSelector(sel);
+  if (!parts) return false;
+  const walk = (n, i) => {
+    if (!(n instanceof FakeElement) || n instanceof FakeShadowRoot) return false;
+    const { tag, classes, not } = parts[i];
+    if ((tag && tag !== n.localName) || !classes.every((c) => n.classList.contains(c)) || not.some((c) => n.classList.contains(c))) return false;
+    if (i === 0) return true;
+    if (parts[i - 1] === '>') return walk(n.parentNode, i - 2);
+    if (parts[i - 1] === '+') return walk(n.parentNode.childNodes[n.parentNode.childNodes.indexOf(n) - 1], i - 2);
+    for (let up = n.parentNode; up; up = up.parentNode) if (walk(up, i - 1)) return true;
+    return false;
+  };
+  return walk(node, parts.length - 1);
+}
+
+// The declarations that apply to `node` on a screen of [width, height] px: media queries, specificity, source order.
+// No inheritance, and shorthands stay as written, except that `flex` also sets flex-shrink.
+function styleOf(rules, node, [width, height]) {
+  const won = new Map();
+  rules.forEach((r, order) => {
+    if (r.media) {
+      const all = r.media.split(' and ').every((c) => {
+        const m = /^\(max-(width|height): ?([\d.]+)px\)$/.exec(c);
+        assert(m, `unsupported media query ${r.media}`);
+        return (m[1] === 'width' ? width : height) <= parseFloat(m[2]);
+      });
+      if (!all) return;
+    }
+    const weights = r.selectors.filter((sel) => matchesSelector(node, sel))
+      .map((sel) => (sel.match(/\./g) || []).length * 1000 + (sel.match(/(^|[ >+])[a-z]/g) || []).length);
+    if (!weights.length) return;
+    const weight = Math.max(...weights) * 1e6 + order;
+    const set = (prop, value) => { if (!won.has(prop) || won.get(prop).weight <= weight) won.set(prop, { value, weight }); };
+    for (const d of r.decls.split(';').filter((x) => x.trim())) {
+      const at = d.indexOf(':');
+      const [prop, value] = [d.slice(0, at).trim(), d.slice(at + 1).trim()];
+      set(prop, value);
+      if (prop === 'flex') set('flex-shrink', value === 'none' ? '0' : value.split(' ')[1] || '1');
+    }
+  });
+  return Object.fromEntries([...won].sort(([x], [y]) => (x < y ? -1 : 1)).map(([prop, { value }]) => [prop, value]));
 }
 
 // ---------------------------------------------------------------------------
@@ -4170,7 +4258,263 @@ async function main() {
     });
   }
 
-  section(`17. v${RELEASE_VERSION} release readiness`);
+  // =========================================================================
+  // v2.1.1 compact layout (iPhone in portrait)
+  // =========================================================================
+  section('17. Runtime: v2.1.1 compact one-row toolbar on narrow screens (iPhone), and the unchanged iPad / desktop one');
+  const PHONES = [[320, 454], [320, 568], [375, 553], [375, 667], [390, 844], [430, 932], [440, 956], [500, 700]];
+  const WIDE = [[501, 900], [667, 375], [744, 1133], [820, 1180], [844, 390], [1024, 768], [1180, 820], [1440, 900]];
+  const SPEEDS = [['Slow (0.5x)', 0.5, 'slow'], ['Normal (1.0x)', 1, 'normal'], ['Fast (2.0x)', 2, 'fast']];
+  // The toolbar of `a` with its own stylesheet applied for a screen size (see styleOf)
+  const styled = (a, settings) => {
+    const tb = openToolbar(a, settings);
+    const nodes = descendants(tb.env.host().shadow);
+    const css = parseCss(nodes.find((n) => n.localName === 'style').textContent);
+    const style = (node, size) => styleOf(css, node, size);
+    const shown = (node, size) => {
+      for (let n = node; n && !(n instanceof FakeShadowRoot); n = n.parentNode) if (style(n, size).display === 'none') return false;
+      return true;
+    };
+    const len = (node, size, prop) => {
+      const v = style(node, size)[prop];
+      assert(/^-?[\d.]+(px)?$/.test(v || ''), `.${node.className} at ${size}: ${prop} is ${JSON.stringify(v)}, expected a fixed length`);
+      return parseFloat(v);
+    };
+    const presets = (box) => descendants(box).filter((n) => n.classList.contains('prof'));
+    return Object.assign(tb, { css, nodes, style, shown, len, inBar: presets(tb.bar), inPop: presets(tb.pop) });
+  };
+  const first = (n) => n.classList._set.values().next().value; // "more on" -> "more"
+  // [width, height] of the one-row bar, from the fixed sizes of what is shown in it
+  const rowSize = (tb, size) => {
+    const kids = tb.bar.childNodes.filter((n) => tb.shown(n, size));
+    const sideways = (n) => { // margin: 0 | 0 2px
+      const m = (tb.style(n, size).margin || '0').split(' ');
+      return 2 * parseFloat(m[1] || m[0]);
+    };
+    const pad = 2 * tb.len(tb.bar, size, 'padding') + 2; // + the 1 px border
+    return [
+      kids.reduce((sum, n) => sum + tb.len(n, size, 'width') + sideways(n), 0) + (kids.length - 1) * tb.len(tb.bar, size, 'gap') + pad,
+      Math.max(...kids.filter((n) => n !== tb.label).map((n) => tb.len(n, size, 'height'))) + pad
+    ];
+  };
+  const popHeight = (tb, size) => {
+    const part = (n) => {
+      if (!tb.shown(n, size)) return 0;
+      if (n.classList.contains('opt')) return tb.len(n, size, 'height');
+      const s = tb.style(n, size);
+      const px4 = (v) => { const p = (v || '0').split(' ').map(parseFloat); return p[0] + (p[2] === undefined ? p[0] : p[2]); }; // top + bottom
+      if (n.classList.contains('pop-title')) return px4(s.padding) + parseFloat(s['font-size']); // line-height: 1
+      const seg = n.childNodes[0];
+      return px4(s.margin) + parseFloat(s['padding-bottom']) + 1 + 2 * tb.len(seg, size, 'padding') + tb.len(seg.childNodes[0], size, 'height');
+    };
+    return tb.pop.childNodes.reduce((sum, n) => sum + part(n), 0) + 2 * tb.len(tb.pop, size, 'padding') + 2;
+  };
+
+  for (const a of artifacts) {
+    await check(`${a.name}: at 320 to 500 px the bar is a single row that cannot wrap, without the presets, about 300 to 330 x 46 px`, () => {
+      const tb = styled(a);
+      for (const size of PHONES) {
+        const what = size.join('x');
+        assertEqual([tb.style(tb.bar, size)['flex-wrap'], tb.style(tb.bar, size)['max-width']], ['nowrap', 'calc(100vw - 16px)'], `${what}: bar [flex-wrap, max-width]`);
+        const row = tb.bar.childNodes.filter((n) => tb.shown(n, size));
+        assertEqual(row.map(first), ['grip', 'play', 'sep', 'step', 'speed', 'step', 'sep', 'more', 'collapse', 'close'], `${what}: the row`);
+        assertEqual(tb.inBar.map((n) => tb.shown(n, size)), [false, false, false], `${what}: presets in the bar`);
+        const [w, h] = rowSize(tb, size);
+        assert(w >= 300 && w <= 330, `${what}: the bar is ${w}px wide`);
+        assert(h >= 44 && h <= 46, `${what}: the bar is ${h}px tall`);
+        if (size[0] >= 375) assert(w <= size[0] - 40, `${what}: ${w}px leaves less than 20 px on each side`);
+        // Below that (320 px) everything but the dividers gives way evenly, so nothing overflows
+        for (const n of row) assertEqual(tb.style(n, size)['flex-shrink'] === '1', n.className !== 'sep', `${what}: .${n.className} may shrink`);
+        const need = row.filter((n) => n.className !== 'sep').reduce((sum, n) => sum + tb.len(n, size, 'width'), 0);
+        const lack = Math.max(0, w - (size[0] - 16));
+        assert(34 * (1 - lack / need) >= 30, `${what}: the buttons shrink to ${(34 * (1 - lack / need)).toFixed(1)}px`);
+        // The speed label keeps its size whatever it says, so "Auto Off" or "10.0x" cannot resize the bar
+        assertEqual(tb.style(tb.label, size)['min-width'], '0', `${what}: speed label min-width`);
+        tb.label.classList.add('msg');
+        assertEqual(rowSize(tb, size), [w, h], `${what}: bar size while a message is shown`);
+        assert(tb.len(tb.label, size, 'font-size') <= 11, `${what}: message font size`);
+        tb.label.classList.remove('msg');
+      }
+    });
+
+    await check(`${a.name}: the compact vertical bar is slim and short, and still gives way to the row when a screen is too short for it`, () => {
+      const tb = styled(a, { layout: 'vertical' });
+      for (const size of PHONES) {
+        const what = size.join('x');
+        const col = tb.bar.childNodes.filter((n) => tb.shown(n, size));
+        assertEqual(col.map(first), ['grip', 'play', 'sep', 'step', 'speed', 'step', 'sep', 'more', 'collapse', 'close'], `${what}: the column`);
+        assertEqual(tb.style(tb.bar, size)['flex-direction'], 'column', `${what}: direction`);
+        const widths = col.filter((n) => n.className !== 'sep').map((n) => tb.len(n, size, 'width'));
+        assertEqual([...new Set(widths)], [42], `${what}: widths in the column`);
+        const tall = col.reduce((sum, n) => sum + (n === tb.label ? 24 : tb.len(n, size, 'height') + (n.className === 'sep' ? 4 : 0)), 0) + (col.length - 1) * tb.len(tb.bar, size, 'gap') + 2 * tb.len(tb.bar, size, 'padding') + 2;
+        assert(tall <= 310, `${what}: ${tall}px tall`);
+        // If the column could shrink, bar.scrollHeight would never tell that it does not fit
+        for (const n of col) assert(tb.style(n, size)['flex-shrink'] !== '1', `${what}: .${n.className} shrinks in the column`);
+        tb.label.classList.add('msg');
+        assertEqual([tb.len(tb.label, size, 'width'), tb.len(tb.label, size, 'font-size')], [42, 10], `${what}: message [width, font size]`);
+        tb.label.classList.remove('msg');
+      }
+    });
+
+    await check(`${a.name}: at 320 to 500 px the popover starts with Slow | Normal | Fast and a divider, above the three switches`, () => {
+      const tb = styled(a);
+      const [group, title, ...rows] = tb.pop.childNodes;
+      assertEqual([group.className, group.getAttribute('role'), group.getAttribute('aria-label'), title.className, rows.map((n) => n.getAttribute('aria-label'))],
+        ['pop-speed', 'group', 'Speed', 'pop-title', ['Auto-Open', 'Auto-Next', 'Vertical Layout']], 'popover children');
+      assertEqual(tb.inPop.map((n) => [n.textContent, n.getAttribute('aria-label')]), [['Slow', 'Slow (0.5x)'], ['Normal', 'Normal (1.0x)'], ['Fast', 'Fast (2.0x)']], 'presets [text, label]');
+      for (const size of PHONES) {
+        const what = size.join('x');
+        assertEqual(tb.inPop.map((n) => tb.shown(n, size)), [true, true, true], `${what}: presets in the popover`);
+        assertEqual([...new Set(tb.inPop.map((n) => tb.style(n, size).flex))], ['1 1 0'], `${what}: three equal segments`);
+        assert(tb.inPop.every((n) => tb.len(n, size, 'height') >= 34), `${what}: presets too low to tap`);
+        assert(/^1px solid /.test(tb.style(group, size)['border-bottom'] || ''), `${what}: no divider`);
+        assert(rows.every((n) => tb.shown(n, size) && tb.len(n, size, 'height') >= 40), `${what}: switches`);
+        assert(tb.len(tb.pop, size, 'width') <= size[0] - 16, `${what}: popover too wide`);
+      }
+    });
+
+    await check(`${a.name}: the popover, with its presets, stays on screen and never covers the More button, wherever the compact toolbar is`, () => {
+      for (const layout of ['horizontal', 'vertical']) {
+        const sized = styled(a, { layout });
+        for (const [W, H] of PHONES) {
+          const popSize = [sized.len(sized.pop, [W, H], 'width'), popHeight(sized, [W, H])];
+          const [w, h] = layout === 'horizontal' ? [Math.min(329, W - 16), 46] : [52, 301];
+          const tb = openToolbar(a, { layout }, (env) => Object.assign(env.sandbox, { innerWidth: W, innerHeight: H }));
+          tb.pop._rect = at(0, 0, ...popSize);
+          for (const fx of [0, 0.5, 1]) {
+            for (let fy = 0; fy <= 1; fy += 0.125) {
+              const box = at(8 + fx * (W - 16 - w), 8 + fy * (H - 16 - h), w, h);
+              const more = layout === 'horizontal' ? at(box.left + w - 116, box.top + 5, 34, 36) : at(box.left + 5, box.top + 182, 42, 36);
+              tb.wrap._rect = box;
+              tb.more._rect = more;
+              tap(tb, tb.more, POINTERS[0]);
+              const q = at(...px(tb.pop), ...popSize);
+              const what = `${W}x${H}, ${layout} at ${box.left},${box.top}, popover ${popSize.join('x')} at ${q.left},${q.top}`;
+              assert(tb.popOpen(), `${what}: not open`);
+              assert(q.left >= 8 && q.top >= 8 && q.right <= W - 8 && q.bottom <= H - 8, `${what}: off screen`);
+              assert(!overlaps(q, more), `${what}: covers the More button`);
+              if (layout === 'horizontal') assert(!overlaps(q, box), `${what}: covers the bar`);
+              tap(tb, tb.more, POINTERS[0]);
+              assert(!tb.popOpen(), `${what}: not closed`);
+            }
+          }
+        }
+      }
+    });
+
+    await check(`${a.name}: the presets in the popover work once per tap (finger, mouse, Apple Pencil), save, and keep the popover open`, () => {
+      for (const kind of POINTERS) {
+        for (const late of kind.click ? [0, 300, 600] : [0]) { // Safari may send the click late
+          const tb = styled(a, { speed: 3.3, profile: null });
+          let calls = 0;
+          const label = tb.label;
+          let text = label.textContent;
+          Object.defineProperty(label, 'textContent', { get: () => text, set(v) { if (v !== text) calls++; text = v; } });
+          tap(tb, tb.more, kind);
+          tb.env.advance(900);
+          SPEEDS.forEach(([name, speed, key], i) => {
+            const what = `${kind.name}, ${name}, click after ${late} ms`;
+            const p = press(tb, tb.inPop[i], kind.type);
+            tb.env.advance(80);
+            p.release();
+            if (kind.type === 'pen') assertEqual(tb.speed(), speed, `${what}: speed right on release`);
+            tb.env.advance(late);
+            if (kind.click) p.click();
+            assertEqual([tb.speed(), tb.text(), tb.popOpen(), tb.playing()], [speed, `${speed.toFixed(1)}x`, true, false], `${what}: [speed, label, popover open, playing]`);
+            assertEqual([tb.env.saved().speed, tb.env.saved().profile, tb.writes(), calls], [speed, key, i + 1, i + 1], `${what}: [saved speed, saved profile, writes, label changes]`);
+            tb.env.advance(900);
+          });
+          assertEqual([tb.pos(), tb.env.log.warnings], [[100, 300], []], `${kind.name}: [position, warnings]`);
+        }
+      }
+    });
+
+    await check(`${a.name}: both preset rows always show the current speed: after a preset, - / +, holding, scrubbing, and when the toolbar opens`, () => {
+      const tb = styled(a, { speed: 1, profile: 'normal' });
+      const active = (want, what) => {
+        for (const [where, row] of [['bar', tb.inBar], ['popover', tb.inPop]]) {
+          assertEqual(row.map((n) => [n.classList.contains('active'), n.getAttribute('aria-pressed')]), SPEEDS.map(([, v]) => [v === want, String(v === want)]), `${what}, ${where}: [active, aria-pressed]`);
+        }
+      };
+      active(1, 'opened at 1.0x');
+      tap(tb, tb.inPop[2], POINTERS[0]);
+      active(2, 'Fast in the popover');
+      tap(tb, tb.inBar[0], POINTERS[0]);
+      active(0.5, 'Slow in the bar');
+      tap(tb, tb.plus, POINTERS[0]);
+      active(null, '+ to 0.6x');
+      tap(tb, tb.minus, POINTERS[0]);
+      active(0.5, '- to 0.5x');
+      let p = press(tb, tb.plus, 'touch');
+      tb.env.advance(3000);
+      p.release();
+      p.click();
+      active([0.5, 1, 2].includes(tb.speed()) ? tb.speed() : null, 'holding +');
+      const from = tb.speed();
+      tb.env.advance(900);
+      p = press(tb, tb.label, 'touch', 200, 20);
+      p.move(200 - Math.round((from - 1) * 150), 20); // 15 px per 0.1x
+      p.release();
+      assert(Math.abs(tb.speed() - 1) < 0.35, `scrubbed to ${tb.speed()}`);
+      while (tb.speed() !== 1) {
+        tb.env.advance(900);
+        tap(tb, tb.speed() > 1 ? tb.minus : tb.plus, POINTERS[0]);
+        active([0.5, 1, 2].includes(tb.speed()) ? tb.speed() : null, `at ${tb.speed()}x`);
+      }
+      const reopened = styled(a, { speed: 2, profile: 'fast' });
+      assertEqual([reopened.inBar, reopened.inPop].map((row) => row.map((n) => n.classList.contains('active'))), [[false, false, true], [false, false, true]], 'opened at 2.0x');
+    });
+
+    await check(`${a.name}: at 320 to 500 px the mini pill is 46 x 78 px with everything in proportion; both halves stay easy to tap`, () => {
+      const tb = styled(a, { collapsed: true });
+      const ring = tb.miniPlay.childNodes[2];
+      const line = tb.mini.childNodes[2];
+      const pill = (size) => ({
+        width: tb.len(tb.mini, size, 'width'),
+        height: tb.len(tb.miniPlay, size, 'height') + tb.len(tb.miniExpand, size, 'height') + 2,
+        buttons: [tb.len(tb.miniPlay, size, 'width'), tb.len(tb.miniExpand, size, 'width')],
+        play: tb.len(tb.miniPlay, size, 'height'),
+        divider: [tb.len(line, size, 'left') * 2 + tb.len(line, size, 'width'), tb.len(line, size, 'top')],
+        corners: [tb.style(tb.miniPlay, size)['border-radius'], tb.style(tb.miniExpand, size)['border-radius']]
+      });
+      for (const size of PHONES) {
+        assertEqual(pill(size), { width: 46, height: 78, buttons: [44, 44], play: 44, divider: [44, 44], corners: ['22px 22px 0 0', '0 0 22px 22px'] }, `${size.join('x')}: pill`);
+        assertEqual([tb.len(ring, size, 'width'), tb.len(ring, size, 'height')], [44, 44], `${size.join('x')}: ring`);
+        assertEqual(ring.getAttribute('viewBox'), '0 0 50 50', 'the ring must scale');
+      }
+      for (const size of WIDE) {
+        assertEqual(pill(size), { width: 52, height: 86, buttons: [50, 50], play: 50, divider: [50, 50], corners: ['25px 25px 0 0', '0 0 25px 25px'] }, `${size.join('x')}: pill`);
+        assertEqual([tb.style(ring, size).width, ring.getAttribute('width')], [undefined, '50'], `${size.join('x')}: ring`);
+      }
+    });
+
+    await check(`${a.name}: wider than 500 px (iPad, desktop, iPhone in landscape) nothing changes: presets in the bar, none in the popover`, () => {
+      for (const settings of [{ layout: 'horizontal' }, { layout: 'vertical' }, { collapsed: true }]) {
+        const tb = styled(a, settings);
+        tap(tb, tb.more, POINTERS[0]);
+        const compact = tb.css.filter((r) => r.media);
+        assert(compact.length > 20, 'no compact rules found');
+        for (const r of compact) assert(/^\(max-width: ?500px\)( and \(max-height: ?520px\))?$/.test(r.media), `unexpected media query ${r.media}`);
+        // Without the compact rules, every element looks the same; only the popover's preset row is new, and hidden
+        const base = tb.css.filter((r) => !r.media);
+        for (const size of WIDE) {
+          const what = `${size.join('x')}, ${JSON.stringify(settings)}`;
+          if (size[0] === 501 || size[0] === 820) {
+            for (const n of tb.nodes) assertEqual(tb.style(n, size), styleOf(base, n, size), `${what}: <${n.localName} class="${n.className}">`);
+          }
+          assertEqual(tb.style(tb.pop.childNodes[0], size), { 'box-sizing': 'border-box', display: 'none' }, `${what}: preset row in the popover`);
+          assertEqual([tb.inPop.map((n) => tb.shown(n, size)), tb.shown(tb.pop.childNodes[1], size)], [[false, false, false], true], `${what}: popover [presets, title]`);
+          if (settings.collapsed) continue;
+          assertEqual(tb.inBar.map((n) => tb.shown(n, size)), [true, true, true], `${what}: presets in the bar`);
+          assertEqual(tb.bar.childNodes.filter((n) => tb.shown(n, size)).map(first), ['grip', 'play', 'sep', 'seg', 'sep', 'step', 'speed', 'step', 'sep', 'more', 'collapse', 'close'], `${what}: the bar`);
+          assertEqual([tb.style(tb.bar, size)['flex-wrap'], tb.style(tb.bar, size).gap, tb.style(tb.bar, size).padding], [settings.layout === 'vertical' ? 'nowrap' : 'wrap', '4px', '5px'], `${what}: bar [flex-wrap, gap, padding]`);
+          assertEqual([tb.plus, tb.more, tb.close].map((n) => [tb.style(n, size)['min-width'], tb.style(n, size).height, tb.style(n, size).width]), Array(3).fill(['38px', '38px', undefined]), `${what}: buttons [min-width, height, width]`);
+        }
+      }
+    });
+  }
+
+  section(`18. v${RELEASE_VERSION} release readiness`);
   await check(`package.json, package-lock.json and @version are all ${RELEASE_VERSION}`, () => {
     const lock = JSON.parse(read('package-lock.json'));
     const metaVersion = (/^\/\/ @version\s+(\S+)$/m.exec(userscript) || [])[1];
@@ -4224,6 +4568,13 @@ async function main() {
     const badge = readme.match(/img\.shields\.io\/badge\/version-v([\d.]+)-/g);
     assertEqual(badge, [`img.shields.io/badge/version-v${RELEASE_VERSION}-`], 'version badge');
     assert(readme.includes(`**Current version: v${RELEASE_VERSION}**`), 'the "Current version" line is out of date');
+  });
+  await check('README.md and CHANGELOG.md describe the one-row toolbar on iPhone and where its presets are', () => {
+    for (const [file, text] of [['README.md', readme], ['CHANGELOG.md', read('CHANGELOG.md')]]) {
+      const line = text.split('\n').find((l) => l.includes('**One-row toolbar on iPhone:**')) || '';
+      const missing = ['**Slow / Normal / Fast**', '**`⋯`** popover', 'iPad'].filter((part) => !line.includes(part));
+      assert(!missing.length, `${file} is missing: ${missing.join(', ')}`);
+    }
   });
   await check('README.md describes the mini pill, and nothing still expands on a tap on the progress ring', () => {
     const missing = ['mini pill', '**Mini pill: ▶ / ❚❚**', '**Mini pill: expand**', 'progress ring'].filter((text) => !readme.includes(text));

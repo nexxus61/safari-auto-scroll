@@ -14,6 +14,7 @@ A floating, frosted-glass auto-scroll toolbar for **Safari on iOS & iPadOS**, bu
 ## What's New in v2.1.1
 
 - **New mini pill:** The collapsed toolbar is now a slim, vertical frosted-glass pill with two buttons. **Play / Pause** with the live progress ring is on top and works right there, without opening the toolbar. A compact **Expand** button is below. Drag the pill from anywhere to move it.
+- **One-row toolbar on iPhone:** On narrow screens the toolbar is now a single slim row that never wraps. **Slow / Normal / Fast** moved into the **`⋯`** popover there. The iPad toolbar is unchanged.
 - **Apple Pencil fix:** Apple Pencil taps on the collapsed toolbar no longer get lost while the page scrolls at **Fast `2.0x`** or more. The page now also stands still while you press a toolbar button.
 
 ### Also new in v2.1
@@ -39,7 +40,7 @@ See the full list in the [Changelog](./CHANGELOG.md).
 
 **Speed**
 
-- **3 presets:** **Slow `0.5x`**, **Normal `1.0x`**, **Fast `2.0x`**.
+- **3 presets:** **Slow `0.5x`**, **Normal `1.0x`**, **Fast `2.0x`**. On iPhone in portrait they are at the top of the **`⋯`** popover.
 - **Fine control:** `0.1x`–`10.0x` in `0.1x` steps with **`-`** / **`+`**.
 - **Press-and-hold repeat:** Hold **`-`** / **`+`** to keep changing the speed. The repeat speeds up the longer you hold.
 - **Drag-to-scrub:** Drag horizontally on the speed label (right = faster, left = slower) to change the speed. In the vertical layout, drag up (faster) or down (slower).
@@ -48,8 +49,8 @@ See the full list in the [Changelog](./CHANGELOG.md).
 
 - **Reading progress:** Live progress bar along the edge of the expanded toolbar and a progress ring on the mini pill. It only updates when the page actually scrolls, so it uses no battery while idle, and lazy-loaded images don't make it jump.
 - **Settings popover (`⋯`):** Three switches for the current site: **Auto-Open**, **Auto-Next**, and **Vertical Layout**. It opens on whichever side of the toolbar has room, and closes when you tap outside it, tap **`⋯`** again, drag the toolbar, or collapse it.
-- **Adaptive layout:** Follows your screen orientation automatically. Use the **Vertical Layout** switch to choose a layout yourself.
-- **Mini pill:** Collapse the toolbar into a slim, vertical pill (52 × 86 px) that hugs the edge of the screen. Its top half plays and pauses and shows the progress ring; its bottom half expands the toolbar again without changing playback.
+- **Adaptive layout:** On screens up to 500 px wide (iPhone in portrait), the toolbar is one compact row. It also follows your screen orientation automatically. Use the **Vertical Layout** switch to choose a layout yourself.
+- **Mini pill:** Collapse the toolbar into a slim, vertical pill (52 × 86 px, or 46 × 78 px on iPhone in portrait) that hugs the edge of the screen. Its top half plays and pauses and shows the progress ring; its bottom half expands the toolbar again without changing playback.
 - **Touch & Apple Pencil:** Full touch, **Apple Pencil**, and **Apple Pencil Pro** support at every speed. Scrolling holds still while you press a button, so your target doesn't move.
 - **Unobtrusive:** The frosted-glass toolbar and the mini pill can be dragged anywhere and auto-dim to **25%** opacity after **3.5 seconds** of inactivity.
 - **Clean isolation:** The UI lives in a **Shadow DOM**, so it can't clash with the page's CSS, and the page's styles are restored when you close it.
@@ -177,7 +178,7 @@ For a fully hands-free series on a normal site, install the [Userscript](#option
 | **▶ / ❚❚** | Play or pause scrolling. |
 | **Double-tap the page** | Play or pause from anywhere, without zooming. |
 | **Touch or scroll the page** | Pauses while you scroll manually, then resumes. |
-| **Slow · Normal · Fast** | Speed presets: `0.5x`, `1.0x`, `2.0x`. |
+| **Slow · Normal · Fast** | Speed presets: `0.5x`, `1.0x`, `2.0x`. On iPhone in portrait, open **`⋯`** to find them. |
 | **`-` / `+` (tap)** | Change the speed by `0.1x` (range `0.1x`–`10.0x`). |
 | **`-` / `+` (press and hold)** | Repeat continuously; the repeat speeds up the longer you hold. |
 | **Drag the speed label** | Scrub the speed: right = faster, left = slower (vertical layout: up = faster, down = slower). |

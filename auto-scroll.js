@@ -352,6 +352,42 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 .now { padding: 0 14px; background: #0a84ff; font-weight: 600; }
 .now:active { background: #3d9bff; }
 .cancel { min-width: 36px; padding: 0; }
+
+/* ---- Compact mode: narrow screens only (iPhone in portrait). The presets move from the bar into the popover, so
+   the bar stays one row that never wraps (329 x 46 px; on 320 px wide screens its buttons shrink a little), and the
+   mini pill is slightly smaller. Wider screens (iPad, desktop) use nothing from here. ---- */
+.pop-speed { display: none; }
+@media (max-width: 500px) {
+  .bar { flex-wrap: nowrap; gap: 3px; padding: 4px; }
+  .bar .seg, .bar .seg + .sep { display: none; }
+  .bar button { width: 34px; min-width: 0; height: 36px; padding: 0; }
+  .bar .play { width: 44px; }
+  .wrap:not(.is-vertical) .bar > :not(.sep) { flex-shrink: 1; }
+  .grip { width: 18px; height: 36px; }
+  /* Fixed width: a longer text ("10.0x", "Auto Off") never resizes the bar */
+  .speed { width: 50px; min-width: 0; }
+  .wrap .speed.msg { font-size: 11px; }
+  .wrap.is-vertical .bar button { width: 42px; }
+  .wrap.is-vertical .grip { width: 42px; height: 14px; }
+  .wrap.is-vertical .speed { width: 42px; }
+  .wrap.is-vertical .speed.msg { font-size: 10px; }
+
+  .pop-speed { display: block; margin: 3px 5px 4px; padding-bottom: 8px; border-bottom: 1px solid rgba(255, 255, 255, .12); }
+  .pop-speed button { flex: 1 1 0; height: 36px; }
+
+  .mini { width: 46px; }
+  .mini button { width: 44px; }
+  .mini .mini-play { height: 44px; border-radius: 22px 22px 0 0; }
+  .mini .mini-expand { height: 32px; border-radius: 0 0 22px 22px; }
+  .wrap .mini .sep { left: 10px; top: 44px; width: 24px; }
+  .mini .ring { width: 44px; height: 44px; }
+  .mini .i-play, .mini .i-pause { width: 20px; height: 20px; }
+}
+/* Also short: a lower popover, so it always has room beside the More button and never covers it */
+@media (max-width: 500px) and (max-height: 520px) {
+  .pop-title { display: none; }
+  .opt { height: 40px; }
+}
 `;
 
     const STROKE = { fill: 'none', stroke: 'currentColor', 'stroke-width': '2.2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' };
@@ -724,15 +760,6 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       btnPlay.appendChild(icon(SHAPE.pause, 18, 'i-pause'));
       bindAction(btnPlay, togglePlay);
 
-      const seg = el('div', 'seg');
-      PROFILES.forEach((p) => {
-        const b = el('button', 'prof', { type: 'button', 'aria-label': p.label + ' (' + p.value.toFixed(1) + 'x)' });
-        b.textContent = p.label;
-        bindAction(b, () => setSpeed(p.value));
-        profileButtons.push({ btn: b, profile: p });
-        seg.appendChild(b);
-      });
-
       const btnMinus = el('button', 'step', { type: 'button', 'aria-label': 'Decrease speed' });
       btnMinus.appendChild(icon(SHAPE.minus, 18));
       bindAction(btnMinus, () => setSpeed(state.speed - SPEED_STEP));
@@ -779,17 +806,19 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       progEl = el('div', 'prog', { 'aria-hidden': 'true' });
       progEl.append(el('div', 'pf ph'), el('div', 'pf pv'));
 
-      bar.append(grip, btnPlay, sep(), seg, sep(), btnMinus, speedLabel, btnPlus, sep(), btnMore, btnCollapse, btnClose);
+      bar.append(grip, btnPlay, sep(), presets(), sep(), btnMinus, speedLabel, btnPlus, sep(), btnMore, btnCollapse, btnClose);
       wrap.append(bar, progEl, mini);
 
-      // Settings popover: the per-site switches
+      // Settings popover: the speed presets (compact mode only, where the bar has no room for them) and the per-site switches
       pop = el('div', 'pop', { role: 'group', 'aria-label': 'Settings for this site' });
       const title = el('div', 'pop-title', { 'aria-hidden': 'true' });
       title.textContent = 'Settings for this site';
       optOpen = option('Auto-Open', 'Open on every visit', SHAPE.pin, () => setAutoOpen(!state.autoOpen));
       optNext = option('Auto-Next', 'Next chapter at page end', SHAPE.next, () => setAutoNext(!state.autoNext));
       optLayout = option('Vertical Layout', 'Stack the toolbar', SHAPE.layout, toggleLayout);
-      pop.append(title, optOpen, optNext, optLayout);
+      const popSpeed = el('div', 'pop-speed', { role: 'group', 'aria-label': 'Speed' });
+      popSpeed.appendChild(presets());
+      pop.append(popSpeed, title, optOpen, optNext, optLayout);
 
       // Countdown toast (Auto-Next)
       toast = el('div', 'toast', { role: 'group', 'aria-label': 'Next chapter' });
@@ -805,6 +834,19 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       root.append(wrap, pop, toast);
 
       (document.documentElement || document.body).appendChild(host);
+    }
+
+    // Slow / Normal / Fast. The bar and the popover have one row each; the stylesheet shows only one of them.
+    function presets() {
+      const seg = el('div', 'seg');
+      PROFILES.forEach((p) => {
+        const b = el('button', 'prof', { type: 'button', 'aria-label': p.label + ' (' + p.value.toFixed(1) + 'x)' });
+        b.textContent = p.label;
+        bindAction(b, () => setSpeed(p.value));
+        profileButtons.push({ btn: b, profile: p });
+        seg.appendChild(b);
+      });
+      return seg;
     }
 
     // One row of the settings popover: icon, name + hint, switch
@@ -983,7 +1025,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       const was = wrap.classList.contains('is-vertical');
       wrap.classList.toggle('is-vertical', vertical);
       // A vertical bar taller than the screen (small phone, phone in landscape) would hide its last buttons:
-      // show the horizontal bar, which wraps to fit, until there is room again. The saved choice is kept.
+      // show the horizontal bar, which wraps to fit (compact: one row), until there is room again. The saved choice is kept.
       if (vertical && !state.collapsed && bar.scrollHeight > viewportSize().h - 2 * EDGE) {
         vertical = false;
         wrap.classList.remove('is-vertical');

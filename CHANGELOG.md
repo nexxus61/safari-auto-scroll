@@ -11,9 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Collapsed mini pill:** the round button is replaced by a single frosted-glass pill (52 × 86 px), vertical in both layouts. **Play / Pause** with the live progress ring is on top and now plays or pauses directly; before, a tap there only expanded the toolbar. A thin divider separates it from a compact **Expand** button, which leaves playback as it is.
 - The whole pill moves as one piece when you drag it from either button. It dims as one, too.
 - Collapsing the toolbar puts the pill back where it was before you expanded it, unless you moved the toolbar in between. A toolbar parked at the right edge collapses into a pill at the right edge.
+- **One-row toolbar on iPhone:** on screens up to 500 px wide, the toolbar is a single row (about 330 × 46 px) that never wraps, instead of two uneven rows. **Slow / Normal / Fast** are at the top of the **`⋯`** popover there, the vertical layout is shorter, and the mini pill is 46 × 78 px. On wider screens (iPad, desktop) nothing changes.
 - While you press a toolbar button, the page stands still and then eases back in. Holding **`-`** / **`+`** and scrubbing the speed label still scroll, so you can see the new speed.
 - The progress indicator that isn't visible is no longer updated, and the ring is only redrawn when it moves by half a pixel or more.
-- **Tests:** `npm run verify` now covers the mini pill and Apple Pencil input at `2.0x`, `5.0x`, and `10.0x`, for all three files.
+- **Tests:** `npm run verify` now covers the mini pill, Apple Pencil input at `2.0x`, `5.0x`, and `10.0x`, and the toolbar's style on iPhone and iPad screen sizes, for all three files.
 
 ### Fixed
 
