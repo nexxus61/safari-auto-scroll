@@ -1,23 +1,23 @@
 # Auto-Scroll for Safari
 
-[![Version v2.0.0](https://img.shields.io/badge/version-v2.0.0-0A84FF)](./CHANGELOG.md)
+[![Version v2.1.0](https://img.shields.io/badge/version-v2.1.0-0A84FF)](./CHANGELOG.md)
 [![iOS 16+ and iPadOS 16+](https://img.shields.io/badge/iOS%20%7C%20iPadOS-16%2B-000000?logo=apple)](#requirements)
 [![License: MIT](https://img.shields.io/badge/license-MIT-34C759)](./LICENSE)
 [![RoutineHub #27329](https://img.shields.io/badge/RoutineHub-%2327329-FF9F0A)](https://routinehub.co/shortcut/27329/)
 
 A floating, frosted-glass auto-scroll toolbar for **Safari on iOS & iPadOS**, built for vertical manhwa, webtoons, and long articles. The toolbar is 100% local JavaScript: no tracking, no analytics, and no network requests from the page. *(The optional Shortcut's weekly update check is the only network request. It is anonymous and is explained under [Privacy](#privacy).)*
 
-> **Current version: v2.0.0** (December 21, 2026) · [What's new](#whats-new-in-v200) · [Install](#installation) · [Controls](#controls--gestures) · [Privacy](#privacy) · [Changelog](./CHANGELOG.md)
+> **Current version: v2.1.0** (December 23, 2026) · [What's new](#whats-new-in-v210) · [Install](#installation) · [Controls](#controls--gestures) · [Privacy](#privacy) · [Changelog](./CHANGELOG.md)
 >
 > **Get the Shortcut on RoutineHub:** [Auto-Scroll #27329](https://routinehub.co/shortcut/27329/)
 
-## What's New in v2.0.0
+## What's New in v2.1.0
 
-- **Safari Userscript with per-site Auto-Open:** Install [`auto-scroll.user.js`](./auto-scroll.user.js) with the free **Userscripts** or **Stay** extension, tap **Pin** (**`Auto On`**) on a site, and the toolbar opens by itself every time you come back. **Silent Start** leaves every other site completely untouched.
-- **Press-and-hold & scrub speed control:** Hold **`-`** / **`+`** to change the speed continuously, or drag directly on the speed label (e.g. **`1.0x`**) to dial in an exact speed.
-- **Reading progress indicator:** A live progress bar on the expanded toolbar and a progress ring around the collapsed floating button.
-- **SPA chapter tracking:** On single-page reader sites, reading progress resets automatically when you move to the next chapter.
-- **Weekly update check (Apple Shortcut):** The Shortcut checks RoutineHub at most once every 7 days and offers a 1-tap **Install Update** when a new version is out.
+- **Simpler toolbar with a `⋯` settings popover:** The **Pin** and **Layout** buttons are gone from the toolbar. One **`⋯`** button opens a frosted-glass card with three switches for the current site: **Auto-Open** (formerly Pin), **Auto-Next**, and **Vertical Layout**. A small blue dot on **`⋯`** shows that Auto-Open or Auto-Next is on.
+- **Auto-Next Chapter:** At the end of a chapter, the toolbar finds the site's own "next chapter" link and shows a 5-second countdown (**`Next in 5s`**). Tap **`Now`** to skip the wait, or **`✕`**, the page, or any toolbar button to cancel. Off by default.
+- **Auto-Resume:** After an automatic chapter change, scrolling continues by itself once the new page has settled (about 1 second).
+
+Your v2.0.0 settings carry over unchanged.
 
 See the full list in the [Changelog](./CHANGELOG.md).
 
@@ -28,7 +28,7 @@ See the full list in the [Changelog](./CHANGELOG.md).
 - **Smooth scrolling:** `requestAnimationFrame` + delta-time loop with gentle ease-in/out.
 - **Smart manual override:** Pauses while you touch or scroll the page yourself, then smoothly resumes.
 - **Double-tap play/pause:** Double-tap anywhere on the page to play or pause, without triggering Safari's zoom.
-- **Auto-stop at the end:** Stops at the bottom of the page with a brief **`End`** notice.
+- **Auto-stop at the end:** Stops at the bottom of the page with a brief **`End`** notice, or moves on to the next chapter if [Auto-Next](#auto-next--auto-resume) is on.
 - **Wake Lock:** Keeps your screen awake while scrolling.
 - **Smart reader detection:** Works on standard pages and on custom scrollable `div` containers used by many reader sites.
 
@@ -42,18 +42,24 @@ See the full list in the [Changelog](./CHANGELOG.md).
 **Toolbar**
 
 - **Reading progress:** Live progress bar along the edge of the expanded toolbar and a progress ring around the collapsed button. It only updates when the page actually scrolls, so it uses no battery while idle, and lazy-loaded images don't make it jump.
-- **Adaptive layout:** Follows your screen orientation automatically, with a **1-tap toggle** between horizontal and vertical layouts.
+- **Settings popover (`⋯`):** Three switches for the current site: **Auto-Open**, **Auto-Next**, and **Vertical Layout**. It opens on whichever side of the toolbar has room, and closes when you tap outside it, tap **`⋯`** again, drag the toolbar, or collapse it.
+- **Adaptive layout:** Follows your screen orientation automatically. Use the **Vertical Layout** switch to choose a layout yourself.
 - **Touch & Apple Pencil:** Full touch, **Apple Pencil**, and **Apple Pencil Pro** support.
 - **Unobtrusive:** Draggable frosted-glass bar that collapses into a compact floating button and auto-dims to **25%** opacity after **3.5 seconds** of inactivity.
 - **Clean isolation:** The UI lives in a **Shadow DOM**, so it can't clash with the page's CSS, and the page's styles are restored when you close it.
-- **Per-site memory:** Speed, layout, position, collapsed state, and auto-open are saved separately for each website.
+- **Per-site memory:** Speed, layout, position, collapsed state, Auto-Open, and Auto-Next are saved separately for each website.
 
 **Auto-Open (Userscript)**
 
-- **Pin (`Auto On`):** Opens the toolbar automatically on future visits to that site.
-- **Long-press ✕ (`Auto Off`):** Turns auto-open off for the site and closes the toolbar.
-- **Silent Start:** On sites you haven't pinned, the userscript doesn't touch the page at all. Auto-opened toolbars always start **paused**. On a pinned site you haven't adjusted yet, the toolbar appears as a dimmed, collapsed button.
+- **Auto-Open switch (`Auto On`):** Opens the toolbar automatically on future visits to that site.
+- **Long-press ✕ (`Auto Off`):** Turns Auto-Open off for the site and closes the toolbar.
+- **Silent Start:** On sites without Auto-Open, the userscript doesn't touch the page at all. Auto-opened toolbars start **paused**, except right after an automatic chapter change ([Auto-Resume](#auto-next--auto-resume)). On an Auto-Open site you haven't adjusted yet, the toolbar appears as a dimmed, collapsed button.
 - **SPA tracking:** Detects `pathname` changes on single-page apps and resets reading progress between chapters. `#hash` and `?query` changes are ignored.
+
+**Auto-Next (all versions)**
+
+- **Smart next-chapter detection:** Uses the page's `rel="next"` link first, then a visible link or button that says **Next**, **Next Chapter**, **Next Page**, **Sonraki**, **Sonraki Bölüm**, **→**, **»**, and similar, or has a typical name such as `next-chap` or `btn-next`.
+- **Loop-safe:** Never follows a disabled, hidden, or empty link, a link to another website, or a link back to the page you are on, so the last chapter simply ends with **`End`**.
 
 ## Requirements
 
@@ -69,11 +75,12 @@ See the full list in the [Changelog](./CHANGELOG.md).
 | | [Option 1: Apple Shortcut](#option-1-apple-shortcut-recommended) | [Option 2: 1-Tap Bookmarklet](#option-2-1-tap-bookmarklet) | [Option 3: Safari Userscript](#option-3-safari-userscript-auto-open-per-site) |
 | --- | --- | --- | --- |
 | **Best for** | Most users; sites with strict CSP | 1-tap access without the Share Sheet | Frequent readers of the same sites |
-| **Opens** | On demand, from the Share Sheet | On demand, from Favorites | **Automatically** on sites you pin |
+| **Opens** | On demand, from the Share Sheet | On demand, from Favorites | **Automatically** on sites with Auto-Open |
+| **Hands-free Auto-Next** | Single-page (SPA) sites only ([details](#auto-next--auto-resume)) | Single-page (SPA) sites only | Also on sites that **load a new page** for each chapter |
 | **Updates** | Built-in weekly check (RoutineHub) | Manual: copy the new code again | Through your extension (`@updateURL`) |
 | **Setup** | Allow Running Scripts | One bookmark | Userscripts or Stay extension |
 
-All three options share the same per-site settings, so you can mix them freely. For example, use the Shortcut or Bookmarklet to pin a site, and let the Userscript open it from then on.
+All three options share the same per-site settings, so you can mix them freely. For example, use the Shortcut or Bookmarklet to turn on **Auto-Open** for a site, and let the Userscript open it from then on.
 
 ### Option 1: Apple Shortcut (Recommended)
 
@@ -87,7 +94,7 @@ Recommended for most users. Install it from **[RoutineHub #27329](https://routin
 
 *Tip: Add **Auto-Scroll** to your Share Sheet **Favorites** (**Edit Actions**) for faster access.*
 
-**Built-in weekly update check.** After the toolbar launches, the Shortcut checks whether 7 days have passed since its last check. It keeps the date of that check in `iCloud Drive/Shortcuts/AutoScroll-LastCheck.txt`. If 7+ days have passed, or the file doesn't exist yet, it saves today's date and sends one anonymous request to RoutineHub's public API. If a version other than `2.0.0` is available, you'll see the release notes and a 1-tap **Install Update** button. Nothing about you, your device, or the pages you read is sent. The Shortcuts app may ask you once to allow the connection to `routinehub.co`. Details are in [`PRIVACY.md`](./PRIVACY.md).
+**Built-in weekly update check.** After the toolbar launches, the Shortcut checks whether 7 days have passed since its last check. It keeps the date of that check in `iCloud Drive/Shortcuts/AutoScroll-LastCheck.txt`. If 7+ days have passed, or the file doesn't exist yet, it saves today's date and sends one anonymous request to RoutineHub's public API. If a version other than `2.1.0` is available, you'll see the release notes and a 1-tap **Install Update** button. Nothing about you, your device, or the pages you read is sent. The Shortcuts app may ask you once to allow the connection to `routinehub.co`. Details are in [`PRIVACY.md`](./PRIVACY.md).
 
 ### Option 2: 1-Tap Bookmarklet
 
@@ -107,26 +114,53 @@ Best for frequent readers. The toolbar opens by itself on the reading sites you 
 **Setup (one time):**
 
 1. Install a free userscript extension from the App Store: **Userscripts** or **Stay**. Open the app once and finish its setup.
-2. Open **Settings → Apps → Safari → Extensions** *(iOS/iPadOS 16–17: **Settings → Safari → Extensions**)*, turn the extension on, and allow it on **All Websites**. The script must be able to check whether each site is pinned.
+2. Open **Settings → Apps → Safari → Extensions** *(iOS/iPadOS 16–17: **Settings → Safari → Extensions**)*, turn the extension on, and allow it on **All Websites**. The script must be able to check whether Auto-Open is on for each site.
 3. In Safari, open the raw script URL:
    `https://raw.githubusercontent.com/nexxus61/safari-auto-scroll/main/auto-scroll.user.js`
 4. Tap the extensions icon in Safari's address bar, choose **Userscripts** or **Stay**, and confirm **Install**.
 
-**Turn auto-open on or off for a site:**
+**Turn Auto-Open on or off for a site:**
 
-1. Open the toolbar on that site once with the **Shortcut** or the **Bookmarklet**. The userscript stays silent on sites that aren't pinned.
-2. Tap the **Pin** button. The speed label briefly shows **`Auto On`**.
+1. Open the toolbar on that site once with the **Shortcut** or the **Bookmarklet**. The userscript stays silent on sites without Auto-Open.
+2. Tap **`⋯`** and turn on **Auto-Open**. The speed label briefly shows **`Auto On`**.
 3. From now on, the toolbar opens automatically every time you visit that site or move to another chapter.
-4. To turn it off, tap **Pin** again (**`Auto Off`**), or **long-press ✕** (about 0.65 s) to turn auto-open off and close in one step. A normal tap on **✕** only closes the toolbar on the current page.
+4. To turn it off, switch **Auto-Open** off again (**`Auto Off`**), or **long-press ✕** (about 0.65 s) to turn it off and close in one step. A normal tap on **✕** only closes the toolbar on the current page.
 
 **Silent Start:**
 
-- **Sites you haven't pinned:** The userscript reads the saved setting for the site and exits right away, without adding any UI, listeners, or changes to the page.
-- **Pinned sites:** The toolbar always starts **paused**, so it never scrolls on its own until you press play. If you haven't adjusted anything on that site yet, it appears as a dimmed, collapsed button. After that, it reopens exactly as you left it (expanded or collapsed, position, speed, layout).
+- **Sites without Auto-Open:** The userscript reads the saved setting for the site and exits right away, without adding any UI, listeners, or changes to the page.
+- **Sites with Auto-Open:** The toolbar starts **paused**, so it never scrolls until you press play. The only exception is a page that Auto-Next itself opened less than 15 seconds ago ([Auto-Resume](#auto-next--auto-resume)). If you haven't adjusted anything on that site yet, it appears as a dimmed, collapsed button. After that, it reopens exactly as you left it (expanded or collapsed, position, speed, layout).
 
 **SPA tracking:** Many reader sites switch chapters without reloading the page. The toolbar detects real page changes (`pathname`) and then pauses, finds the new scroll area, and resets reading progress. `#hash` and `?query` changes are ignored.
 
 **Updates:** The script's `@updateURL` and `@downloadURL` headers point to the raw file above on the `main` branch. Your extension uses them to check for and install new versions, automatically or on request depending on its settings.
+
+---
+
+## Auto-Next & Auto-Resume
+
+Read a whole series hands-free. Tap **`⋯`** and turn on **Auto-Next** for the site (**`Next On`**). It is off by default and saved per site.
+
+**At the end of a chapter:**
+
+1. The toolbar looks for the next chapter: `rel="next"` links first, then the visible link or button that most clearly says so (English and Turkish texts, arrows, and common class / ID names).
+2. If it finds one, a small toast counts down from **`Next in 5s`**. Tap **`Now`** to go at once.
+3. To stay on the page, tap **`✕`**, touch the page, scroll up, or use any toolbar button. Leaving the tab cancels the countdown too.
+4. When the countdown ends, the site's own link is opened in the same tab, as if you had tapped it. If the page grows during the countdown (late-loading images), scrolling continues instead.
+5. If there is no safe next link, for example on the last chapter, nothing is clicked and you see the usual **`End`**.
+
+**Auto-Resume:** After an automatic chapter change, scrolling starts again once the new page has had about 1 second to settle. Touch the page, use the toolbar, or go back during that second and it stays paused. Pages you open, refresh, or go back to yourself never start on their own.
+
+**Which version do I need?** It depends on how the site changes chapters:
+
+| The site's chapters open as... | Userscript (with Auto-Open) | Shortcut / Bookmarklet |
+| --- | --- | --- |
+| **A new page** (full reload; most manhwa sites) | Opens the next chapter, the toolbar reopens by itself, and scrolling resumes | Opens the next chapter, but the toolbar closes with the old page. Open it again to keep reading (within 15 seconds, scrolling resumes by itself) |
+| **The same page** (single-page app / SPA) | The toolbar stays open and scrolling resumes | The toolbar stays open and scrolling resumes |
+
+For a fully hands-free series on a normal site, install the [Userscript](#option-3-safari-userscript-auto-open-per-site) and turn on both **Auto-Open** and **Auto-Next**.
+
+**Good to know:** Chapters are told apart by the address path (`/chapter-12`). Sites where only the `?query` or `#hash` part changes end with **`End`**, because such a link can't be safely distinguished from the page you are already on.
 
 ---
 
@@ -141,21 +175,25 @@ Best for frequent readers. The toolbar opens by itself on the reading sites you 
 | **`-` / `+` (tap)** | Change the speed by `0.1x` (range `0.1x`–`10.0x`). |
 | **`-` / `+` (press and hold)** | Repeat continuously; the repeat speeds up the longer you hold. |
 | **Drag the speed label** | Scrub the speed: right = faster, left = slower (vertical layout: up = faster, down = slower). |
-| **Pin** | Toggle auto-open for this site (`Auto On` / `Auto Off`; used by the Userscript). |
-| **Layout toggle** | Switch between horizontal and vertical layouts; the icon shows the layout it switches to. |
+| **`⋯`** | Open or close the settings for this site. A blue dot means Auto-Open or Auto-Next is on. |
+| **`⋯` → Auto-Open** | Open the toolbar automatically on this site (`Auto On` / `Auto Off`; used by the Userscript). |
+| **`⋯` → Auto-Next** | Go to the next chapter at the end of the page (`Next On` / `Next Off`). |
+| **`⋯` → Vertical Layout** | Switch between the vertical and horizontal layouts. |
 | **Collapse** | Shrink the toolbar into a floating button with a progress ring; tap the button to expand. |
 | **Drag the toolbar's handle / the floating button** | Move the toolbar anywhere on screen. |
 | **✕ (tap)** | Close the toolbar on this page. |
-| **✕ (long-press, ~0.65 s)** | Turn auto-open off for this site (`Auto Off`) and close. |
+| **✕ (long-press, ~0.65 s)** | Turn Auto-Open off for this site (`Auto Off`) and close. |
+| **Countdown toast: `Now` / ✕** | Go to the next chapter at once / stay on this page. |
 
-The toolbar dims to 25% after 3.5 seconds of inactivity. Touch it to bring it back.
+The toolbar dims to 25% after 3.5 seconds of inactivity (not while the settings are open). Touch it to bring it back.
 
 ---
 
 ## Privacy
 
-- **No network requests from the page:** The in-page JavaScript ([`auto-scroll.js`](./auto-scroll.js), [`bookmarklet.js`](./bookmarklet.js), and [`auto-scroll.user.js`](./auto-scroll.user.js)) makes **zero** network requests. There are no analytics, telemetry, ads, or cookies.
-- **Local settings only:** Preferences (speed, layout, position, collapsed state, auto-open) are stored in the browser's `localStorage`, separately for each website, and never leave your device.
+- **No network requests from the page:** The in-page JavaScript ([`auto-scroll.js`](./auto-scroll.js), [`bookmarklet.js`](./bookmarklet.js), and [`auto-scroll.user.js`](./auto-scroll.user.js)) makes **zero** network requests of its own. There are no analytics, telemetry, ads, or cookies. If you turn on Auto-Next, it opens the site's own next-chapter link, like a tap on it would.
+- **Local settings only:** Preferences (speed, layout, position, collapsed state, Auto-Open, Auto-Next) are stored in the browser's `localStorage`, separately for each website, and never leave your device.
+- **Auto-Resume flag:** An automatic chapter change leaves a single-use note in the tab's `sessionStorage`. It is ignored after 15 seconds and never leaves the browser.
 - **Apple Shortcut update check:** At most once every 7 days, the Shortcut sends one anonymous `GET` request to RoutineHub's public API to check for a new version. It sends no personal data, browsing history, page URLs, or device identifiers.
 - **Userscript updates:** If auto-update is turned on in Userscripts or Stay, the extension may fetch the script from GitHub (`raw.githubusercontent.com`).
 
@@ -165,13 +203,17 @@ Read the full, precise policy, including how to delete all stored data, in **[`P
 
 - **Nothing happens:** Turn off Reader View and make sure JavaScript is on (**Settings → Apps → Safari → Advanced → JavaScript**). For the Shortcut, check that **Allow Running Scripts** is on.
 - **Bookmarklet does nothing on one site:** The site probably blocks bookmarklets with a strict CSP. Use the [Apple Shortcut](#option-1-apple-shortcut-recommended) there.
-- **Userscript doesn't open the toolbar:** Auto-open only works on sites you pinned. Open the toolbar there once with the Shortcut or Bookmarklet, tap **Pin** (`Auto On`), then reload. Also check that the extension is allowed on **All Websites**.
+- **Userscript doesn't open the toolbar:** It only opens on sites with Auto-Open. Open the toolbar there once with the Shortcut or Bookmarklet, tap **`⋯`**, turn on **Auto-Open** (`Auto On`), then reload. Also check that the extension is allowed on **All Websites**.
+- **Where did Pin and Layout go?** Both are in the **`⋯`** settings now, as **Auto-Open** and **Vertical Layout**. Your saved choices are kept.
+- **Auto-Next only shows `End`:** The page has no next link the toolbar can safely follow (see [Auto-Next & Auto-Resume](#auto-next--auto-resume)). On the last chapter, this is expected.
+- **The next chapter opens, but the toolbar is gone:** The site reloads the page for each chapter. Use the [Userscript](#option-3-safari-userscript-auto-open-per-site) with **Auto-Open** turned on.
+- **The screen locks after an automatic chapter change:** Safari may not allow Wake Lock on a new page until you have touched it. Touch the page once and the toolbar asks again.
 
 ## Files
 
 - [`auto-scroll.js`](./auto-scroll.js): Full, readable source code, also used inside the Apple Shortcut. This is the only hand-edited source file.
 - [`bookmarklet.js`](./bookmarklet.js): Minified single-line bookmarklet for Safari Favorites *(generated)*.
-- [`auto-scroll.user.js`](./auto-scroll.user.js): Userscript for **Userscripts** / **Stay** with per-site auto-open *(generated)*.
+- [`auto-scroll.user.js`](./auto-scroll.user.js): Userscript for **Userscripts** / **Stay** with per-site Auto-Open *(generated)*.
 - [`scripts/`](./scripts): Build ([`build.mjs`](./scripts/build.mjs)) and verification ([`verify.mjs`](./scripts/verify.mjs)) scripts.
 
 ## Development

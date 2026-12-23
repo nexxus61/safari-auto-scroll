@@ -4,6 +4,25 @@ All notable changes to Auto-Scroll for Safari are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-23
+
+### Added
+
+- **Auto-Next Chapter:** a new per-site switch, off by default. When scrolling reaches the end of the page, the toolbar looks for the next chapter: `<link rel="next">` or `a[rel="next"]` first, then a visible link or button with a common text (`Next`, `Next Chapter`, `Next Page`, `Sonraki`, `Sonraki Bölüm`, `→`, `»`, ...) or class / ID (`next-chap`, `next_page`, `btn-next`, ...).
+- **Safety guards for Auto-Next:** it never follows disabled, `aria-disabled`, or hidden elements, empty, `#`, or `javascript:` links, links to other websites, "next" controls of carousels, players, or comment sections, or any link whose path is the current page (no reload loops on the last chapter). Without a valid target, it stops with the usual **`End`** notice.
+- **Countdown toast:** a small frosted-glass pill counts down 5 seconds (**`Next in 5s`**), with **`Now`** to go at once and **`✕`** to cancel. Touching the page, scrolling up, using any toolbar control, or leaving the tab also cancels it. If the page grows meanwhile (lazy-loaded images), scrolling continues instead.
+- **Auto-Resume:** after an automatic chapter change, scrolling starts again about 1 second after the new page opens, both on full page loads (Userscript with Auto-Open) and on single-page sites. If the chapter is still loading, it waits up to 8 more seconds. A touch, a toolbar press, or going back cancels it. It relies on a single-use `sessionStorage` flag that is valid for 15 seconds, so refreshing or going back later never starts scrolling.
+- **Settings popover:** the new **`⋯`** button opens a frosted-glass card with three labeled switches for the current site: **Auto-Open**, **Auto-Next**, and **Vertical Layout**. It opens above, below, or beside the toolbar, wherever there is room, and always stays on screen. It closes when you tap outside it, tap **`⋯`** again, drag the toolbar, or collapse it. An accent dot on **`⋯`** shows that Auto-Open or Auto-Next is on.
+- **Tests:** `npm run verify` now covers the popover, the `autoNext` setting, next-chapter detection and its guards, the countdown, and Auto-Resume, for all three files.
+
+### Changed
+
+- **Simpler toolbar:** the **Pin** and **Layout** buttons moved into the **`⋯`** popover as **Auto-Open** and **Vertical Layout**. All v2.0.0 gestures work as before, including long-press **✕** (**`Auto Off`**).
+- The per-site settings record gains an `autoNext` field. Settings saved by v2.0.0 (and v1.1) are kept as they are, with Auto-Next off.
+- Auto-opened toolbars still start paused, except on a page that Auto-Next opened less than 15 seconds ago.
+- While scrolling, a touch on the page requests the Wake Lock again if Safari refused it, which can happen on automatically opened pages.
+- [`PRIVACY.md`](./PRIVACY.md) describes the `autoNext` field and the Auto-Resume flag.
+
 ## [2.0.0] - 2026-12-21
 
 Implemented in pull requests [#1](https://github.com/nexxus61/safari-auto-scroll/pull/1) through [#5](https://github.com/nexxus61/safari-auto-scroll/pull/5) (Phases 1–5), plus the Apple Shortcut update on [RoutineHub #27329](https://routinehub.co/shortcut/27329/).
@@ -55,5 +74,6 @@ First release published in this repository: the Apple Shortcut source ([`auto-sc
 
 Versions before 1.1 predate this repository's history and are not recorded here.
 
-[2.0.0]: https://github.com/nexxus61/safari-auto-scroll/compare/1d9a96b...main
+[2.1.0]: https://github.com/nexxus61/safari-auto-scroll/compare/8cf0b1a...main
+[2.0.0]: https://github.com/nexxus61/safari-auto-scroll/compare/1d9a96b...8cf0b1a
 [1.1]: https://github.com/nexxus61/safari-auto-scroll/tree/1d9a96b

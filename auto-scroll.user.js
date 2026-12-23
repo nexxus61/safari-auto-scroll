@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Auto-Scroll for Safari
 // @namespace    https://github.com/nexxus61/safari-auto-scroll
-// @version      2.0.0
+// @version      2.1.0
 // @description  Floating frosted-glass auto-scroll toolbar for Safari on iOS & iPadOS with per-site auto-open.
 // @author       Nexxus
 // @match        *://*/*
@@ -50,10 +50,12 @@
   // ---- Launch mode (build hook) ----
   // 'manual': started by the Apple Shortcut or the bookmarklet. Toggles the toolbar open/closed (v1.1 behavior).
   // 'auto'  : started by the userscript (auto-open). Never closes an open toolbar and never calls completion(),
-  //           always starts paused, and opens as a dimmed collapsed button (Silent Start) until the site is customized.
+  //           starts paused (unless Auto-Next just brought the reader here, see AUTO-RESUME), and opens as a dimmed
+  //           collapsed button (Silent Start) until the site is customized.
   // scripts/build.mjs rewrites this exact line for auto-scroll.user.js, so keep it on a single line.
   const LAUNCH_MODE = 'auto';
 
+  const VERSION = '2.1.0'; // Same as package.json (checked by `npm run verify`)
   const INSTANCE_KEY = '__mwAutoScrollInstance__';
   const HOST_TAG = 'mw-autoscroll-host';
   const DESTROY_EVENT = 'mwautoscroll:destroy';
@@ -101,7 +103,10 @@
     ];
     const LAYOUTS = ['horizontal', 'vertical'];
     const STORAGE_KEY = 'mwAutoScroll.v1'; // Unchanged since v1.1 so saved per-site settings carry over
-    const SCHEMA_VERSION = 2;              // v2 adds autoOpen + hasCustomized to the same record
+    // v2 adds autoOpen + hasCustomized to the same record. 2.1.0 adds autoNext without a new version number:
+    // a missing field reads as false, and v2.0.0 ignores fields it does not know.
+    const SCHEMA_VERSION = 2;
+    const RESUME_KEY = 'mwAutoScroll.resume'; // sessionStorage: single-use Auto-Resume flag, { ts, from }
     const MAX_DT = 0.05;
     const START_EASE_MS = 500;
     const CHANGE_EASE_MS = 400;
@@ -133,7 +138,41 @@
     const LONG_PRESS_MS = 650;             // Hold the close button this long to turn auto-open off
     const CLOSE_CONFIRM_MS = 650;          // ...then "Auto Off" shows this long before the toolbar closes
     const RESYNC_MS = 250;                 // Re-detect the scroll target this long after an SPA navigation / view swap
+    const POPUP_GAP = 8;                   // Space between the toolbar and the settings popover / countdown toast
+    const TOAST_BOTTOM = 28;               // Countdown toast: distance from the bottom edge...
+    const TOAST_TOP = 16;                  // ...or from the top edge when the toolbar is in the way
+    const NEXT_COUNTDOWN_S = 5;            // Auto-Next: seconds before moving on to the next chapter
+    const NEXT_CANCEL_UP_PX = 40;          // ...cancelled by scrolling up this far
+    const NEXT_GROWTH_PX = 100;            // ...and the page grew this much (lazy loading): not the end yet
+    const NEXT_CONTEXT_LEVELS = 3;         // Ancestors checked for carousels, comments and other unrelated "next" buttons
+    const RESUME_TTL_MS = 15000;           // Auto-Resume flag: valid this long after an automatic transition
+    const RESUME_SETTLE_MS = 1000;         // Wait for the new page's layout and images before scrolling
+    const RESUME_POLL_MS = 500;            // Nothing to scroll yet (still loading): look again this often...
+    const RESUME_LOAD_MS = 8000;           // ...for at most this long
+    const RESUME_WATCH_MS = 300;           // Look for the new pathname this often after following the next link
+    const RESUME_MIN_TRAVEL = 50;          // A resumed page must scroll this far before it can advance again
     const PASSIVE = { passive: true };
+
+    // ---- Auto-Next: what counts as a "next chapter" control ----
+    // Matched against plainText(): lower case, no accents ("Sonraki Bölüm" -> "sonraki bolum"), no symbols around it.
+    // Best first; the index is the rank. Write a "#" as \x23 (a raw one breaks the bookmarklet URL).
+    const NEXT_TEXT = [
+      // "Next Chapter", "Read next episode: Title", "Next chapter 13" / "Sonraki Bölüm", "Sonraki bölüme geç"
+      /^(?:(?:go to|read|continue to) )?(?:the )?next (?:chapter|chap|ch|episode|ep|part|issue)\.?(?: ?[\d:(\x23\-\u2013\u2014].*)?$|^(?:bir )?(?:sonraki|siradaki) (?:bolume?|kisim|kisma|fasikule?)(?: (?:gec|git|oku))?(?: ?[\d:(\x23\-\u2013\u2014].*)?$/,
+      // "Next Page" / "Sonraki Sayfa"
+      /^(?:(?:go to|continue to) )?(?:the )?next page(?: ?[\d:(\-\u2013\u2014].*)?$|^(?:bir )?(?:sonraki|siradaki) sayfa(?:ya)?(?: (?:gec|git))?(?: ?[\d:(\-\u2013\u2014].*)?$/,
+      // "Next", "Next: Title" / "Sonraki", "İleri"
+      /^(?:next|sonraki|siradaki|ileri)(?: ?[:\-\u2013\u2014\u2192\u203a\u00bb].*)?$/
+    ];
+    const NEXT_ARROW = /^[\u2192\u21d2\u2794\u279c\u27a1\u27f6\u203a\u276f]+$/; // Arrows and single angle quotes
+    const NEXT_CHEVRONS = /^(?:\u00bb+|>>+)$/;                                 // Often "last page", so ranked lower
+    // One word of a class / id: next, nextchap, btnnext, chapternext, nextpagebtn... ("nextend" or "context" do not match)
+    const NEXT_CLASS = /^(?:btn|nav|link|page|chapter|chap|ch|go)*next(?:chapter|chap|ch|page|episode|ep|btn|button|link|post)*$/;
+    // An arrow or a class alone is not enough when the visible text or the label says it goes somewhere else
+    const NOT_NEXT = /^(?:(?:go|back|return) to )?(?:the )?(?:prev|previous|back|last|first|home|log ?in|sign|register|subscribe|share|search|close|cancel|comments?|reply|onceki|geri|ilk|son|ana sayfa|giris|kapat|iptal|yorum)(?![a-z])/;
+    // Class / id words of carousels, players, comments... whose "next" is not the next chapter
+    const NEXT_UNRELATED = /^(?:slick|swiper|slides|slider|slideshow|carousel|splide|glide|owl|flickity|lightbox|fancybox|player|video|audio|calendar|datepicker|month|week|comments?|commentlist|repl(?:y|ies)|disqus|related|recommend(?:ed|ations?)?|tour|wizard|step|cookies?|consent|ads?|advert|sponsor(?:ed)?)$/;
+    const NEXT_MAX_TEXT = 160;             // Longer texts are content blocks, not navigation
 
     // How this instance was started: 'manual' (Shortcut / bookmarklet) or 'auto' (userscript auto-open).
     const LAUNCH = options && options.launchMode === 'auto' ? 'auto' : 'manual';
@@ -144,7 +183,7 @@
     const CSS = `
 :host { all: initial; }
 *, *::before, *::after { box-sizing: border-box; }
-.wrap {
+.wrap, .pop, .toast {
   position: fixed; left: 0; top: 0;
   width: max-content;
   pointer-events: auto;
@@ -155,9 +194,8 @@
   -webkit-text-size-adjust: 100%;
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
   font-size: 14px; line-height: 1; color: #fff;
-  opacity: 1;
-  transition: opacity .5s ease;
 }
+.wrap { opacity: 1; transition: opacity .5s ease; }
 .wrap.dim { opacity: .25; }
 .wrap.dragging { opacity: 1; transition: none; }
 .bar {
@@ -211,14 +249,16 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 }
 .seg button.active { background: rgba(255, 255, 255, .95); color: #111; box-shadow: 0 1px 4px rgba(0, 0, 0, .3); }
 .step { padding: 0; }
-.layout { padding: 0; }
-/* ---- Auto-open pin: tilted when off; upright, filled and tinted when on ---- */
-.pin { padding: 0; }
-.pin svg { transform: rotate(45deg); transition: transform .18s ease; }
-.pin.on { background: rgba(10, 132, 255, .38); box-shadow: inset 0 0 0 1px rgba(10, 132, 255, .9); }
-.pin.on:active { background: rgba(10, 132, 255, .55); }
-.pin.on svg { transform: none; }
-.pin.on path { fill: currentColor; }
+/* ---- More button: highlighted while the popover is open; accent dot while Auto-Open or Auto-Next is on ---- */
+.more { padding: 0; position: relative; }
+.more.open { background: rgba(255, 255, 255, .24); }
+.more::after {
+  content: ""; position: absolute; right: 6px; top: 6px;
+  width: 7px; height: 7px; border-radius: 50%;
+  background: #0a84ff; box-shadow: 0 0 0 1.5px rgba(24, 24, 28, .7);
+  opacity: 0; transition: opacity .18s ease;
+}
+.more.on::after { opacity: 1; }
 .speed {
   flex: none; min-width: 56px; text-align: center;
   align-self: stretch;
@@ -250,11 +290,6 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 .wrap.collapsed .fab { display: inline-flex; }
 .wrap.is-playing .fab { color: #30d158; box-shadow: 0 0 0 2.5px #30d158, 0 8px 24px rgba(0, 0, 0, .35); }
 .fab:active { transform: scale(.92); }
-
-/* ---- Layout toggle icon: shows the layout it will switch TO ---- */
-.i-layout-h { display: none; }
-.wrap.is-vertical .i-layout-v { display: none; }
-.wrap.is-vertical .i-layout-h { display: block; }
 
 /* ---- Vertical layout ---- */
 .wrap.is-vertical .bar {
@@ -300,6 +335,51 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 .ring circle { fill: none; stroke-width: 2; }
 .rt { stroke: rgba(255, 255, 255, .12); }
 .ra { stroke: rgba(255, 255, 255, .8); transition: stroke-dashoffset .35s ease-out; }
+
+/* ---- Settings popover and countdown toast: siblings of the toolbar, so they never change its size and are
+   never dimmed with it. left / top are set by the script. When closed they stay hit-testable for a moment
+   (visibility delay), so the tap that closed them cannot land on a link underneath. ---- */
+.pop, .toast {
+  max-width: calc(100vw - 16px);
+  background: rgba(24, 24, 28, .74);
+  -webkit-backdrop-filter: blur(20px) saturate(170%);
+  backdrop-filter: blur(20px) saturate(170%);
+  border: 1px solid rgba(255, 255, 255, .14);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .35), inset 0 1px 0 rgba(255, 255, 255, .08);
+  opacity: 0; visibility: hidden;
+  transition: opacity .18s ease, visibility 0s linear .25s;
+}
+.pop.on, .toast.on { opacity: 1; visibility: visible; transition-delay: 0s; }
+.pop { width: 264px; padding: 5px; border-radius: 18px; overflow-x: hidden; overflow-y: auto; }
+.pop-title { padding: 7px 10px 6px; font-size: 11px; font-weight: 600; letter-spacing: .3px; color: rgba(255, 255, 255, .55); }
+.opt {
+  width: 100%; height: 46px; padding: 0 9px 0 10px; gap: 10px;
+  justify-content: flex-start; text-align: left;
+  background: transparent;
+}
+.opt:active { transform: none; background: rgba(255, 255, 255, .12); }
+.opt svg { flex: none; color: rgba(255, 255, 255, .7); }
+.opt.on svg { color: #64b1ff; }
+.opt-text { flex: 1 1 auto; min-width: 0; }
+.opt-name, .opt-hint { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.opt-name { font-size: 14px; line-height: 18px; font-weight: 600; }
+.opt-hint { font-size: 11px; line-height: 14px; color: rgba(255, 255, 255, .6); }
+.sw {
+  flex: none; position: relative; width: 38px; height: 23px; border-radius: 12px;
+  background: rgba(255, 255, 255, .2); transition: background-color .18s ease;
+}
+.sw::after {
+  content: ""; position: absolute; left: 2px; top: 2px; width: 19px; height: 19px; border-radius: 50%;
+  background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .35); transition: transform .18s ease;
+}
+.opt.on .sw { background: #0a84ff; }
+.opt.on .sw::after { transform: translateX(15px); }
+.toast { display: flex; align-items: center; gap: 5px; padding: 5px 5px 5px 15px; border-radius: 24px; background: rgba(24, 24, 28, .62); }
+.toast-text { margin-right: 7px; font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.toast button { height: 36px; border-radius: 18px; }
+.now { padding: 0 14px; background: #0a84ff; font-weight: 600; }
+.now:active { background: #3d9bff; }
+.cancel { min-width: 36px; padding: 0; }
 `;
 
     const STROKE = { fill: 'none', stroke: 'currentColor', 'stroke-width': '2.2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' };
@@ -311,13 +391,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       ],
       minus: [['path', Object.assign({ d: 'M5 12h14' }, STROKE)]],
       plus: [['path', Object.assign({ d: 'M12 5v14M5 12h14' }, STROKE)]],
-      layoutH: [
-        ['rect', Object.assign({ x: '2.5', y: '8', width: '19', height: '8', rx: '2.6' }, STROKE)],
-        ['circle', { cx: '7.5', cy: '12', r: '1.2', fill: 'currentColor' }],
-        ['circle', { cx: '12', cy: '12', r: '1.2', fill: 'currentColor' }],
-        ['circle', { cx: '16.5', cy: '12', r: '1.2', fill: 'currentColor' }]
-      ],
-      layoutV: [
+      layout: [
         ['rect', Object.assign({ x: '8', y: '2.5', width: '8', height: '19', rx: '2.6' }, STROKE)],
         ['circle', { cx: '12', cy: '7.5', r: '1.2', fill: 'currentColor' }],
         ['circle', { cx: '12', cy: '12', r: '1.2', fill: 'currentColor' }],
@@ -326,6 +400,12 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       collapse: [['path', Object.assign({ d: 'M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5' }, STROKE)]],
       close: [['path', Object.assign({ d: 'M6.5 6.5l11 11M17.5 6.5l-11 11' }, STROKE)]],
       pin: [['path', Object.assign({ d: 'M8 3.5h8M9.5 3.5V9l-3 4.5h11l-3-4.5V3.5M12 13.5V21' }, STROKE)]],
+      next: [['path', Object.assign({ d: 'M5 5.5l9 6.5-9 6.5zM18.5 5.5v13' }, STROKE)]],
+      more: [
+        ['circle', { cx: '5', cy: '12', r: '2', fill: 'currentColor' }],
+        ['circle', { cx: '12', cy: '12', r: '2', fill: 'currentColor' }],
+        ['circle', { cx: '19', cy: '12', r: '2', fill: 'currentColor' }]
+      ],
       grip: [
         ['circle', { cx: '9', cy: '6', r: '1.6', fill: 'currentColor' }],
         ['circle', { cx: '15', cy: '6', r: '1.6', fill: 'currentColor' }],
@@ -344,8 +424,10 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     const actions = new Map();
     const stepDirs = new Map(); // + / - button -> +1 / -1 (hold-to-repeat)
 
-    let host = null, root = null, wrap = null, btnPlay = null, btnLayout = null, btnPin = null, btnClose = null, fab = null, speedLabel = null;
+    let host = null, root = null, wrap = null, btnPlay = null, btnMore = null, btnClose = null, fab = null, speedLabel = null;
     let progEl = null, ringArc = null, bar = null;
+    let pop = null, optOpen = null, optNext = null, optLayout = null, popOpen = false; // Settings popover
+    let toast = null, toastText = null, btnNow = null;                                 // Countdown toast
     const profileButtons = [];
 
     const state = loadSettings();
@@ -375,11 +457,17 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     // progEasing = easing back after lazy-loaded content made the page taller, progSnap = next update shows the raw ratio
     let progShown = 0, progTop = 0, progMax = 0, progTs = 0, progKey = -1, progEasing = false, progSnap = true;
     let progRaf = 0, scrollEl = null;   // Pending progress frame; container whose scroll listener is attached
+    let upNext = null;                  // Auto-Next countdown: { left, top, height, timer } while the toast is up
+    let resumeTimer = 0, resumeBy = 0;  // Pending Auto-Resume (settle delay), and when to stop waiting for content
+    let resumeFrom = null;              // ...and the pathname of the chapter that Auto-Next left
+    let resumeWatch = 0, resumeAt = 0;  // The next link was followed here: waiting for the new pathname / page
+    let resumed = false, travel = 0;    // This playback was started by Auto-Resume; how far it has scrolled
 
     const api = {
       destroy,
       toggle: () => togglePlay(),
       launchMode: LAUNCH,
+      version: VERSION,
       getSettings: () => Object.assign({}, state) // Read-only snapshot of this site's settings
     };
 
@@ -393,7 +481,8 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       setTarget(detectTarget(false));
       updateProgress();
       if (!silent) wake(); // Silent Start stays dimmed (no idle timer) until the user interacts
-      if (AUTO_START && LAUNCH === 'manual') play(); // An auto launch always starts paused
+      if (AUTO_START && LAUNCH === 'manual') play(); // An auto launch starts paused...
+      if (takeResumeFlag()) scheduleResume();        // ...unless Auto-Next opened this page a moment ago
     } catch (err) {
       destroy();
       throw err;
@@ -471,10 +560,11 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     function defaultSettings() {
       // layout: null = automatic (follows screen orientation), 'horizontal' / 'vertical' = manual choice
       // autoOpen: open the toolbar automatically on this site (userscript whitelist)
-      // hasCustomized: the user has changed a setting on this site
+      // autoNext: move on to the next chapter at the end of the page
+      // hasCustomized: the user has adjusted the toolbar (speed, layout, position, collapse) on this site
       return {
         speed: 1.0, profile: 'normal', x: null, y: null, collapsed: false, layout: null,
-        autoOpen: false, hasCustomized: false
+        autoOpen: false, autoNext: false, hasCustomized: false
       };
     }
 
@@ -495,10 +585,12 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
             if (typeof o.hasCustomized === 'boolean') {
               s.hasCustomized = o.hasCustomized;
               s.autoOpen = o.autoOpen === true;
+              s.autoNext = o.autoNext === true; // Missing in v2.0.0 records: off
             } else {
-              // Legacy v1.1 record: the user already configured this site, and auto-open did not exist yet
+              // Legacy v1.1 record: the user already configured this site, and these did not exist yet
               s.hasCustomized = true;
               s.autoOpen = false;
+              s.autoNext = false;
             }
           }
         }
@@ -511,11 +603,12 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 
     function saveSettings(options) {
       // Every save path (speed, layout, position, collapse) is a user change, so it marks the site as customized.
-      // Pass { customized: false } for a save that must not do that (the auto-open pin).
+      // Pass { customized: false } for a save that must not do that (the Auto-Open and Auto-Next switches).
       if (!(options && options.customized === false)) state.hasCustomized = true;
-      // A site that is not customized stores the defaults plus autoOpen, so the Silent Start state
+      // A site that is not customized stores the defaults plus these two switches, so the Silent Start state
       // (collapsed) and the computed default position never end up in storage
-      const s = state.hasCustomized ? state : Object.assign(defaultSettings(), { autoOpen: state.autoOpen });
+      const s = state.hasCustomized ? state
+        : Object.assign(defaultSettings(), { autoOpen: state.autoOpen, autoNext: state.autoNext });
       try {
         window.localStorage.setItem(STORAGE_KEY, JSON.stringify({
           v: SCHEMA_VERSION,
@@ -526,6 +619,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
           collapsed: s.collapsed,
           layout: s.layout,
           autoOpen: s.autoOpen,
+          autoNext: s.autoNext,
           hasCustomized: s.hasCustomized
         }));
       } catch (_) {}
@@ -587,6 +681,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
           if (blocked) return;
         }
         if (now() < suppressClickUntil) return;
+        takeOver(btn); // For clicks without a pointerdown (VoiceOver, keyboard)
         wake();
         fn();
       };
@@ -606,6 +701,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       if (holdBlock && holdBlock.btn === btn && now() < holdBlock.until) return;
       penFiredBtn = btn;
       penFiredAt = now();
+      takeOver(btn);
       wake();
       fn();
     }
@@ -671,14 +767,9 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       bindAction(btnPlus, () => setSpeed(state.speed + SPEED_STEP));
       stepDirs.set(btnPlus, 1);
 
-      btnPin = el('button', 'pin', { type: 'button', 'aria-label': 'Auto-open on this site', title: 'Auto-open on this site', 'aria-pressed': 'false' });
-      btnPin.appendChild(icon(SHAPE.pin, 18));
-      bindAction(btnPin, () => setAutoOpen(!state.autoOpen));
-
-      btnLayout = el('button', 'layout', { type: 'button', 'aria-label': 'Switch to vertical layout' });
-      btnLayout.appendChild(icon(SHAPE.layoutV, 18, 'i-layout-v'));
-      btnLayout.appendChild(icon(SHAPE.layoutH, 18, 'i-layout-h'));
-      bindAction(btnLayout, toggleLayout);
+      btnMore = el('button', 'more', { type: 'button', 'aria-label': 'More settings', title: 'More settings', 'aria-expanded': 'false' });
+      btnMore.appendChild(icon(SHAPE.more, 18));
+      bindAction(btnMore, () => setPopover(!popOpen));
 
       const btnCollapse = el('button', 'collapse', { type: 'button', 'aria-label': 'Collapse' });
       btnCollapse.appendChild(icon(SHAPE.collapse, 18));
@@ -705,17 +796,65 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       progEl = el('div', 'prog', { 'aria-hidden': 'true' });
       progEl.append(el('div', 'pf ph'), el('div', 'pf pv'));
 
-      bar.append(grip, btnPlay, sep(), seg, sep(), btnMinus, speedLabel, btnPlus, sep(), btnPin, btnLayout, btnCollapse, btnClose);
+      bar.append(grip, btnPlay, sep(), seg, sep(), btnMinus, speedLabel, btnPlus, sep(), btnMore, btnCollapse, btnClose);
       wrap.append(bar, progEl, fab);
-      root.appendChild(wrap);
+
+      // Settings popover: the per-site switches
+      pop = el('div', 'pop', { role: 'group', 'aria-label': 'Settings for this site' });
+      const title = el('div', 'pop-title', { 'aria-hidden': 'true' });
+      title.textContent = 'Settings for this site';
+      optOpen = option('Auto-Open', 'Open on every visit', SHAPE.pin, () => setAutoOpen(!state.autoOpen));
+      optNext = option('Auto-Next', 'Next chapter at page end', SHAPE.next, () => setAutoNext(!state.autoNext));
+      optLayout = option('Vertical Layout', 'Stack the toolbar', SHAPE.layout, toggleLayout);
+      pop.append(title, optOpen, optNext, optLayout);
+
+      // Countdown toast (Auto-Next)
+      toast = el('div', 'toast', { role: 'group', 'aria-label': 'Next chapter' });
+      toastText = el('span', 'toast-text', { role: 'status' });
+      btnNow = el('button', 'now', { type: 'button', 'aria-label': 'Now, go to the next chapter' });
+      btnNow.textContent = 'Now';
+      bindAction(btnNow, goNext);
+      const btnCancel = el('button', 'cancel', { type: 'button', 'aria-label': 'Cancel' });
+      btnCancel.appendChild(icon(SHAPE.close, 14));
+      bindAction(btnCancel, stopCountdown);
+      toast.append(toastText, btnNow, btnCancel);
+
+      root.append(wrap, pop, toast);
 
       (document.documentElement || document.body).appendChild(host);
     }
 
-    function updateLayoutButton() {
-      if (!wrap || !btnLayout) return;
-      const vertical = wrap.classList.contains('is-vertical');
-      btnLayout.setAttribute('aria-label', vertical ? 'Switch to horizontal layout' : 'Switch to vertical layout');
+    // One row of the settings popover: icon, name + hint, switch
+    function option(name, hint, shape, fn) {
+      const b = el('button', 'opt', { type: 'button', role: 'switch', 'aria-label': name, title: hint, 'aria-checked': 'false' });
+      const text = el('span', 'opt-text');
+      const n = el('span', 'opt-name');
+      n.textContent = name;
+      const h = el('span', 'opt-hint');
+      h.textContent = hint;
+      text.append(n, h);
+      b.append(icon(shape, 18), text, el('span', 'sw'));
+      bindAction(b, fn);
+      return b;
+    }
+
+    function setSwitch(btn, checked) {
+      btn.classList.toggle('on', checked);
+      btn.setAttribute('aria-checked', checked ? 'true' : 'false');
+    }
+
+    // The saved choice, or the layout on screen while the layout is automatic. They differ only when a vertical
+    // bar does not fit (see updateOrientation), so the switch always shows and changes what is saved.
+    function isVerticalChosen() {
+      return state.layout ? state.layout === 'vertical' : wrap.classList.contains('is-vertical');
+    }
+
+    function updateSwitches() {
+      if (!wrap || !optLayout) return;
+      setSwitch(optOpen, state.autoOpen);
+      setSwitch(optNext, state.autoNext);
+      setSwitch(optLayout, isVerticalChosen());
+      btnMore.classList.toggle('on', state.autoOpen || state.autoNext);
     }
 
     function updateUI() {
@@ -730,11 +869,9 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
         btn.classList.toggle('active', active);
         btn.setAttribute('aria-pressed', active ? 'true' : 'false');
       });
-      btnPin.classList.toggle('on', state.autoOpen);
-      btnPin.setAttribute('aria-pressed', state.autoOpen ? 'true' : 'false');
       speedLabel.textContent = labelOverride || (state.speed.toFixed(1) + 'x');
       speedLabel.classList.toggle('msg', labelMsg);
-      updateLayoutButton();
+      updateSwitches();
     }
 
     function wake() {
@@ -743,7 +880,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       idleTimer = cancel(idleTimer);
       idleTimer = later(() => {
         idleTimer = 0;
-        if (!drag && !hold && !scrub && wrap) wrap.classList.add('dim');
+        if (!drag && !hold && !scrub && !popOpen && wrap) wrap.classList.add('dim'); // Closing the popover calls wake()
       }, IDLE_MS);
     }
 
@@ -767,13 +904,30 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       showLabel('End', 1800);
     }
 
-    // ================= AUTO-OPEN (pin + close long press) =================
-    // Never marks the site as customized: pinning a new site keeps hasCustomized false, which the
-    // userscript accepts (autoOpen === true && typeof hasCustomized === 'boolean') and opens in Silent Start.
+    // ================= SETTINGS POPOVER =================
+    function setPopover(open) {
+      if (popOpen === open || !pop) return;
+      popOpen = open;
+      pop.classList.toggle('on', open);
+      btnMore.classList.toggle('open', open);
+      btnMore.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (open) placePopover();
+      wake();
+    }
+
+    // ================= AUTO-OPEN (switch + close long press) AND AUTO-NEXT (switch) =================
+    // Neither marks the site as customized: turning Auto-Open on for a new site keeps hasCustomized false, which
+    // the userscript accepts (autoOpen === true && typeof hasCustomized === 'boolean') and opens in Silent Start.
     function setAutoOpen(on) {
       state.autoOpen = !!on;
       saveSettings({ customized: false });
       showLabel(state.autoOpen ? 'Auto On' : 'Auto Off', STATUS_MS, true);
+    }
+
+    function setAutoNext(on) {
+      state.autoNext = !!on;
+      saveSettings({ customized: false });
+      showLabel(state.autoNext ? 'Next On' : 'Next Off', STATUS_MS, true);
     }
 
     function startCloseHold(e) {
@@ -800,6 +954,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     }
 
     function setCollapsed(c) {
+      setPopover(false);
       state.collapsed = !!c;
       updateUI();
       updateOrientation(); // The expanded bar may not fit vertically any more
@@ -835,35 +990,35 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
         vertical = false;
         wrap.classList.remove('is-vertical');
       }
-      updateLayoutButton();
+      updateSwitches();
       return was !== vertical;
     }
 
     function toggleLayout() {
       if (destroyed || !wrap) return;
-      const vertical = wrap.classList.contains('is-vertical');
-      // Remember where the layout button is, so it stays under the finger / pencil after the switch
-      const before = btnLayout.getBoundingClientRect();
-      state.layout = vertical ? 'horizontal' : 'vertical';
+      // Remember where the More button is, so the toolbar turns around it (the popover stays anchored to it)
+      const before = btnMore.getBoundingClientRect();
+      state.layout = isVerticalChosen() ? 'horizontal' : 'vertical';
       updateOrientation();
-      const after = btnLayout.getBoundingClientRect();
+      const after = btnMore.getBoundingClientRect();
       if (state.x != null && state.y != null) {
         state.x += before.left - after.left;
         state.y += before.top - after.top;
       }
-      clampAndApply(); // Keep the bar fully inside the screen edges
+      clampAndApply(); // Keep the bar fully inside the screen edges, and move the popover along
       saveSettings();
       scheduleProgress();
       wake();
     }
 
-    function measure() {
-      const r = wrap.getBoundingClientRect();
+    function measure(node) {
+      const r = (node || wrap).getBoundingClientRect();
       return { w: r.width || 50, h: r.height || 50 };
     }
 
-    function clampPos(x, y) {
-      const s = measure();
+    // Keeps a box of size `s` (default: the toolbar) at x, y inside the screen edges
+    function clampPos(x, y, s) {
+      s = s || measure();
       const vp = viewportSize();
       const maxX = Math.max(EDGE, vp.w - s.w - EDGE);
       const maxY = Math.max(EDGE, vp.h - s.h - EDGE);
@@ -890,6 +1045,53 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       state.x = p.x;
       state.y = p.y;
       applyPos();
+      if (popOpen) placePopover();
+      if (upNext) placeToast();
+    }
+
+    // Puts the popover next to the toolbar, centered on the More button: above or below a horizontal bar, beside a
+    // vertical one, or on whichever side has room. A toolbar that fills the screen is partly covered instead,
+    // around the More button, so it stays free to close the popover. Always clamped to the screen.
+    function placePopover() {
+      const vp = viewportSize();
+      pop.style.maxHeight = Math.max(0, vp.h - 2 * EDGE) + 'px';
+      const s = measure(pop);
+      const more = btnMore.getBoundingClientRect();
+      const x = (more.left + more.right - s.w) / 2;
+      const y = (more.top + more.bottom - s.h) / 2;
+      const vertical = wrap.classList.contains('is-vertical');
+      const gap = POPUP_GAP + EDGE;
+      const sides = (r) => { // room: free space left over on that side of `r`
+        const above = { x, y: r.top - POPUP_GAP - s.h, room: r.top - gap - s.h };
+        const below = { x, y: r.bottom + POPUP_GAP, room: vp.h - r.bottom - gap - s.h };
+        const left = { x: r.left - POPUP_GAP - s.w, y, room: r.left - gap - s.w };
+        const right = { x: r.right + POPUP_GAP, y, room: vp.w - r.right - gap - s.w };
+        const beside = left.room > right.room ? [left, right] : [right, left];
+        return vertical ? beside.concat(above, below) : [above, below].concat(beside);
+      };
+      const all = sides(wrap.getBoundingClientRect()).concat(sides(more));
+      const best = all.find((c) => c.room >= -POPUP_GAP / 2) || all.reduce((a, c) => (c.room > a.room ? c : a));
+      const p = clampPos(best.x, best.y, s);
+      pop.style.left = p.x + 'px';
+      pop.style.top = p.y + 'px';
+    }
+
+    // Bottom center, or the next free spot along the bottom / top edge when the toolbar (or popover) is there
+    function placeToast() {
+      const vp = viewportSize();
+      const s = measure(toast);
+      const taken = (popOpen ? [wrap, pop] : [wrap]).map((n) => n.getBoundingClientRect());
+      const spots = [];
+      [(vp.w - s.w) / 2, EDGE, vp.w - s.w - EDGE].forEach((x) => {
+        [vp.h - s.h - TOAST_BOTTOM, TOAST_TOP].forEach((y) => spots.push(clampPos(x, y, s)));
+      });
+      const free = spots.find((p) => taken.every((r) => (
+        p.x >= r.right + POPUP_GAP || p.x + s.w <= r.left - POPUP_GAP ||
+        p.y >= r.bottom + POPUP_GAP || p.y + s.h <= r.top - POPUP_GAP
+      )));
+      const p = free || spots[0];
+      toast.style.left = p.x + 'px';
+      toast.style.top = p.y + 'px';
     }
 
     function onResize() {
@@ -920,12 +1122,30 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     }
 
     // ================= DRAGGING + PENCIL =================
+    // The user takes over: any press except the toast's Now button stops the Auto-Next countdown and a pending
+    // Auto-Resume.
+    function takeOver(btn) {
+      if (btn && btn === btnNow) return;
+      stopCountdown();
+      cancelResume();
+    }
+
+    // A press on the page itself (touch, pencil or mouse)
+    function onPagePress() {
+      takeOver();
+      setPopover(false);
+    }
+
+    // Shared by the toolbar, the settings popover and the countdown toast (see bindSurface)
     function onPointerDown(e) {
       wake();
       syncPage();
       if (e.pointerType === 'mouse' && e.button !== 0) return;
       const t = e.target;
       const btn = t && t.closest ? t.closest('button') : null;
+      const onToolbar = e.currentTarget === wrap;
+      takeOver(btn);
+      if (onToolbar && btn !== btnMore) setPopover(false); // The More button toggles it itself
       holdBlock = null; // A new press starts a new interaction
 
       // Apple Pencil: track button presses ourselves (click is unreliable with the pencil in Safari)
@@ -936,6 +1156,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
         }
       }
 
+      if (!onToolbar) return; // The popover and the toast only have buttons: nothing to drag, hold or scrub
       if (btn && stepDirs.has(btn)) startHold(e, btn, stepDirs.get(btn));
       if (btn && btn === btnClose) startCloseHold(e);
       if (btn && btn !== fab) return; // No dragging from buttons (except the collapsed icon)
@@ -1291,6 +1512,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       checkTarget();
       const t = now();
       const top = getTop();
+      if (upNext && top < upNext.top - NEXT_CANCEL_UP_PX) stopCountdown(); // Scrolled back up
       const view = getViewHeight();
       const max = getScrollHeight() - view;
       let raw = 0; // A page that cannot scroll (or reports odd values) shows 0
@@ -1370,10 +1592,13 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       }, RESYNC_MS);
     }
 
-    // Silent reset: pause and start the new page clean. Speed, layout, position, collapsed state and
-    // autoOpen stay as they are, and the toolbar is neither moved nor closed.
+    // Silent reset: pause and start the new page clean. Speed, layout, position, collapsed state, autoOpen and
+    // autoNext stay as they are, and the toolbar is neither moved nor closed. Only a transition made by Auto-Next
+    // (it left the flag) starts scrolling again; if the site redirects meanwhile, the settle delay starts over.
     function handleSpaNavigation() {
       pause(); // Also releases the wake lock
+      stopCountdown();
+      if (takeResumeFlag() || resumeTimer) scheduleResume();
       if (labelOverride) clearLabel(); // "End" belonged to the previous page
       bottomSince = 0;
       stuckSince = 0;
@@ -1384,6 +1609,12 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       setTarget(detectTarget(false)); // Moves the container scroll listener if the scroller changed
       refreshProgress();              // No easing tail from the previous page: the next update shows the raw ratio
       scheduleResync();
+    }
+
+    // Back / forward to another page: never resume there
+    function onPopState() {
+      if (curPath() !== lastPath) cancelResume();
+      checkPath();
     }
 
     function hookHistory() {
@@ -1420,6 +1651,268 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       histHooks.length = 0;
     }
 
+    // ================= AUTO-NEXT: FINDING THE NEXT CHAPTER =================
+    function plainText(v) {
+      return String(v || '').slice(0, 4 * NEXT_MAX_TEXT).normalize('NFKD').toLowerCase()
+        .replace(/[\u00ad\u0300-\u036f\u200b-\u200f\ufe0e\ufe0f]/g, '').replace(/\u0131/g, 'i')
+        .replace(/\s+/g, ' ').trim();
+    }
+
+    // Without the arrows and punctuation around it: "next chapter »" -> "next chapter"
+    function coreText(text) {
+      return text.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+    }
+
+    function phraseRank(text) {
+      const core = coreText(text);
+      return core ? NEXT_TEXT.findIndex((re) => re.test(core)) + 1 : 0;
+    }
+
+    function classWords(node) {
+      return ((node.getAttribute('class') || '') + ' ' + (node.getAttribute('id') || ''))
+        .replace(/([a-z\d])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z]+/);
+    }
+
+    function hasRel(node, name) {
+      return (node.getAttribute('rel') || '').toLowerCase().split(/\s+/).indexOf(name) !== -1;
+    }
+
+    // Is this element, or a close ancestor, part of a carousel, player, comment section...?
+    function inUnrelatedWidget(node) {
+      let n = node;
+      for (let i = 0; n && n !== document.body && i <= NEXT_CONTEXT_LEVELS; i++, n = n.parentElement) {
+        if (classWords(n).some((w) => NEXT_UNRELATED.test(w))) return true;
+      }
+      return false;
+    }
+
+    // How clearly an <a> / <button> says "next chapter": 1 (best) to 6, or 0 when it does not
+    function nextRank(node) {
+      const raw = String(node.textContent || '');
+      if (raw.length > 4 * NEXT_MAX_TEXT || hasRel(node, 'prev')) return 0;
+      const text = plainText(raw);
+      if (text.length > NEXT_MAX_TEXT) return 0;
+      const label = plainText(node.getAttribute('aria-label') || node.getAttribute('title'));
+      let rank = phraseRank(text) || phraseRank(label);
+      if (!rank && text) {
+        // A card such as <a><small>Next chapter</small><b>Chapter 13</b></a>: look at its innermost elements
+        for (const n of node.querySelectorAll('*')) {
+          if (!n.children.length) rank = phraseRank(plainText(n.textContent));
+          if (rank) break;
+        }
+      }
+      if (rank === 1) return 1;
+      if (!rank && !NOT_NEXT.test(coreText(text)) && !NOT_NEXT.test(coreText(label))) {
+        const symbol = text.replace(/ /g, '');
+        if (NEXT_ARROW.test(symbol)) rank = 4;
+        else if (NEXT_CHEVRONS.test(symbol)) rank = 5;
+        else if (classWords(node).some((w) => NEXT_CLASS.test(w))) rank = 6;
+      }
+      return rank && !inUnrelatedWidget(node) ? rank : 0;
+    }
+
+    function cleanPath(p) {
+      try { p = decodeURI(p); } catch (_) {}
+      return p.replace(/\/+$/, '');
+    }
+
+    // The absolute URL a link leads to, or '' when it must not be followed: empty, "#...", javascript: and other
+    // non-web links, other websites (ads), and links to this very page. The last one is the loop guard: only the
+    // pathname counts, like in checkPath(), so the final chapter can never reload itself again and again.
+    function nextUrl(node) {
+      const raw = String(node.getAttribute('href') || '').trim();
+      if (!raw || raw.charCodeAt(0) === 35) return ''; // 35: number sign
+      const here = window.location;
+      let u;
+      try { u = new URL(raw, document.baseURI || here.href); } catch (_) { return ''; }
+      const site = (h) => String(h).replace(/^www\./, '');
+      if (!/^https?:$/.test(u.protocol) || site(u.hostname) !== site(here.hostname)) return '';
+      return cleanPath(u.pathname) === cleanPath(curPath()) ? '' : u.href;
+    }
+
+    // The parent counts too: <li class="disabled"><a>Next</a></li>. Class names like "disabled:opacity-50" do not.
+    function isDisabled(node) {
+      return [node, node.parentElement].some((n) => !!n && (
+        n.getAttribute('disabled') !== null || n.getAttribute('aria-disabled') === 'true' ||
+        (n.getAttribute('class') || '').split(/\s+/).some((c) => /^(?:[a-z]+[-_]+)*disabled$/i.test(c))
+      ));
+    }
+
+    function isShown(node) {
+      const cs = getComputedStyle(node);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' || cs.pointerEvents === 'none') return false;
+      const r = node.getBoundingClientRect(); // Also empty inside a display: none parent
+      return r.width > 0 && r.height > 0;
+    }
+
+    // Checks one candidate: { el, url } (el: click it, null: open url), or null if it cannot be used safely
+    function nextTarget(node) {
+      const button = node.localName === 'button';
+      const url = button ? '' : nextUrl(node);
+      if (button ? node.form : !url) return null; // Never submit a form
+      if (node.localName === 'link') return { el: null, url };
+      if (isDisabled(node) || !isShown(node) || node.getAttribute('download') !== null) return null;
+      // A link that opens a new tab is opened in this one instead (Safari would block the new tab)
+      const sameTab = button || /^(?:_self|_top|_parent)?$/i.test(node.getAttribute('target') || '');
+      return { el: sameTab ? node : null, url };
+    }
+
+    // The next chapter of this page, or null. 1: <link rel="next">, then a[rel="next"]. 2: the visible link or
+    // button that says so most clearly; of equals, the one closest to the middle of the screen.
+    function findNext() {
+      try {
+        const links = Array.from(document.querySelectorAll('a'));
+        const semantic = Array.from(document.querySelectorAll('link')).concat(links).filter((n) => hasRel(n, 'next'));
+        for (const node of semantic) {
+          const next = nextTarget(node);
+          if (!next) continue;
+          if (next.el) return next;
+          // Prefer a visible link to the same URL: clicking it keeps a single-page site (and this toolbar) alive
+          for (const a of links) {
+            const twin = nextUrl(a) === next.url ? nextTarget(a) : null;
+            if (twin && twin.el) return twin;
+          }
+          return next;
+        }
+        const middle = viewportSize().h / 2;
+        let best = null, bestRank = 0, bestDist = 0;
+        for (const node of document.querySelectorAll('a, button')) {
+          const rank = nextRank(node);
+          if (!rank || (best && rank > bestRank)) continue;
+          const next = nextTarget(node);
+          if (!next) continue;
+          const r = node.getBoundingClientRect();
+          const dist = Math.abs((r.top + r.bottom) / 2 - middle);
+          if (best && rank === bestRank && dist >= bestDist) continue;
+          best = next;
+          bestRank = rank;
+          bestDist = dist;
+        }
+        return best;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    // ================= AUTO-NEXT: COUNTDOWN =================
+    function startCountdown() {
+      stopCountdown();
+      upNext = { left: NEXT_COUNTDOWN_S, top: getTop(), height: getScrollHeight(), timer: 0 };
+      showCountdown();
+      placeToast();
+      toast.classList.add('on');
+    }
+
+    function showCountdown() {
+      toastText.textContent = 'Next in ' + upNext.left + 's';
+      upNext.timer = later(countdownTick, 1000);
+    }
+
+    function countdownTick() {
+      if (!upNext || checkPath()) return; // checkPath: the site moved on by itself
+      if (getScrollHeight() > upNext.height + NEXT_GROWTH_PX) {
+        play(); // More of this page has loaded: keep reading (also closes the toast)
+        return;
+      }
+      upNext.left--;
+      if (upNext.left > 0) showCountdown();
+      else goNext();
+    }
+
+    function stopCountdown() {
+      if (!upNext) return;
+      cancel(upNext.timer);
+      upNext = null;
+      toast.classList.remove('on');
+    }
+
+    // The countdown ended, or "Now" was tapped
+    function goNext() {
+      if (!upNext) return;
+      stopCountdown();
+      const next = findNext(); // Look again: the page may have changed during the countdown
+      if (!next) {
+        showEndNotice();
+        return;
+      }
+      armResume();
+      try {
+        if (next.el) next.el.click();
+        else window.location.assign(next.url);
+      } catch (_) {
+        cancelResume();
+      }
+    }
+
+    // ================= AUTO-RESUME =================
+    // The flag is written right before Auto-Next leaves and is read exactly once: by the next page's toolbar, or
+    // here when a single-page site only changes the pathname. It holds a timestamp and the pathname that was left.
+    function armResume() {
+      try {
+        window.sessionStorage.setItem(RESUME_KEY, JSON.stringify({ ts: Date.now(), from: curPath() }));
+      } catch (_) {
+        return; // Storage blocked: the next page just starts paused
+      }
+      resumeAt = Date.now();
+      resumeWatch = later(watchNavigation, RESUME_WATCH_MS);
+    }
+
+    function dropResumeFlag() {
+      try { window.sessionStorage.removeItem(RESUME_KEY); } catch (_) {}
+    }
+
+    // True once, if Auto-Next left less than 15 s ago. The flag is removed before anything else happens.
+    function takeResumeFlag() {
+      resumeWatch = cancel(resumeWatch);
+      try {
+        const raw = window.sessionStorage.getItem(RESUME_KEY);
+        if (raw === null) return false;
+        window.sessionStorage.removeItem(RESUME_KEY);
+        const saved = JSON.parse(raw);
+        resumeFrom = typeof saved.from === 'string' ? saved.from : null;
+        const age = Date.now() - saved.ts;
+        return typeof saved.ts === 'number' && age >= 0 && age <= RESUME_TTL_MS;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    // While paused nothing else looks at the pathname, and the history hooks cannot see the page's own calls from
+    // a userscript's isolated world. Ends with the flag's lifetime: the link did not lead anywhere.
+    function watchNavigation() {
+      resumeWatch = 0;
+      if (checkPath()) return;
+      if (Date.now() - resumeAt >= RESUME_TTL_MS) dropResumeFlag();
+      else resumeWatch = later(watchNavigation, RESUME_WATCH_MS);
+    }
+
+    function scheduleResume() {
+      cancel(resumeTimer);
+      resumeBy = now() + RESUME_SETTLE_MS + RESUME_LOAD_MS;
+      resumeTimer = later(resumeTick, RESUME_SETTLE_MS);
+    }
+
+    function resumeTick() {
+      resumeTimer = 0;
+      if (document.hidden) return;
+      // Back on the chapter that was left: a button or redirect that reloads the last chapter (nextUrl() cannot
+      // see that), or Back / refresh before the next page opened. Resuming here could loop forever.
+      if (resumeFrom !== null && cleanPath(resumeFrom) === cleanPath(curPath())) return;
+      setTarget(detectTarget(false));
+      // Nothing to scroll: the chapter is still loading (or the old one is still on screen)
+      const left = getScrollHeight() - getViewHeight() - getTop();
+      if (left <= RESUME_MIN_TRAVEL && now() < resumeBy) resumeTimer = later(resumeTick, RESUME_POLL_MS);
+      else play(true);
+    }
+
+    // The user took over (touch, toolbar, Play, Back): also forget a flag that is still waiting for its page
+    function cancelResume() {
+      resumeTimer = cancel(resumeTimer);
+      if (!resumeWatch) return;
+      resumeWatch = cancel(resumeWatch);
+      dropResumeFlag();
+    }
+
     // ================= SPEED / EASING =================
     function targetVelocity() {
       return state.speed * BASE_PX_PER_SEC;
@@ -1451,9 +1944,13 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     }
 
     // ================= PLAYBACK =================
-    function play() {
+    function play(byResume) {
       if (destroyed || playing) return;
       checkPath(); // Catch up on a navigation the history hooks could not see before measuring
+      stopCountdown();
+      cancelResume();
+      resumed = byResume === true;
+      travel = 0;
       cancelProgress(); // frame() takes over the progress updates
       setTarget(detectTarget(false));
       prepareTarget(target);
@@ -1490,8 +1987,11 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     }
 
     function autoStop() {
+      // A resumed page that never scrolled (still loading, or too short) was not read: do not skip ahead
+      const read = !resumed || travel >= RESUME_MIN_TRAVEL;
       pause();
-      showEndNotice();
+      if (state.autoNext && read && isAtBottom() && findNext()) startCountdown();
+      else showEndNotice();
       wake();
     }
 
@@ -1530,6 +2030,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
             if (!stuckSince) stuckSince = ts;
           } else {
             stuckSince = 0;
+            travel += after - before;
           }
         }
 
@@ -1611,12 +2112,20 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       } catch (_) {}
     }
 
+    // The user left (another tab, or away from this page): never navigate or start scrolling behind their back.
+    // The Auto-Resume flag stays: this also runs while Auto-Next leaves for the next page.
+    function onLeave() {
+      stopCountdown();
+      resumeTimer = cancel(resumeTimer);
+      releaseWakeLock();
+    }
+
     function onVisibility() {
       if (document.hidden) {
+        onLeave();
         stopHold(true);
         stopCloseHold();
         stopScrub(true);
-        releaseWakeLock();
         touching = false;
         tap = null;
         lastTap = null;
@@ -1654,6 +2163,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     function onTouchStart(e) {
       if (isFromHost(e)) return;
       syncPage();
+      onPagePress();
       touching = true;
       if (e.touches.length !== 1) {
         if (tap) tap.multi = true;
@@ -1674,6 +2184,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 
     function onTouchMove(e) {
       if (isFromHost(e)) return;
+      cancelResume(); // The touch may have started before this page's toolbar opened
       touching = true;
       if (!tap || tap.multi) return;
       const t = e.touches[0];
@@ -1690,6 +2201,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       if (allUp) {
         touching = false;
         cooldownUntil = t0 + TOUCH_COOLDOWN_MS;
+        if (playing) acquireWakeLock(); // Safari may refuse it on a resumed page until the first touch
       }
       const cur = tap;
       if (allUp) tap = null;
@@ -1726,24 +2238,43 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 
     function onWheel() {
       syncPage();
+      cancelResume();
       cooldownUntil = now() + TOUCH_COOLDOWN_MS;
     }
 
     // ================= EVENTS =================
-    function bindEvents() {
+    // Pointer handling of one floating part (toolbar, settings popover, countdown toast)
+    function bindSurface(node) {
       const stopBubble = (e) => e.stopPropagation();
 
+      on(node, 'pointerdown', onPointerDown);
+      on(node, 'pointermove', onPointerMove);
+      // onControlEnd runs first, so a finished hold blocks the Apple Pencil release step (onPenUp)
+      on(node, 'pointerup', onControlEnd);
+      on(node, 'pointerup', onPointerEnd);
+      on(node, 'pointerup', onPenUp);
+      on(node, 'pointercancel', onControlEnd);
+      on(node, 'pointercancel', onPointerEnd);
+      on(node, 'pointercancel', onPenCancel);
+      // touchmove is only blocked during an actual drag or scrub, so the pencil's micro-movements
+      // don't cancel the tap and swallow the click (touch-action: none already prevents scrolling)
+      on(node, 'touchmove', (e) => {
+        if (((drag && drag.moved) || (scrub && scrub.active)) && e.cancelable) e.preventDefault();
+        e.stopPropagation();
+      }, { passive: false });
+      on(node, 'contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      ['pointerdown', 'pointerup', 'touchstart', 'touchend', 'touchcancel', 'mousedown', 'mouseup', 'click', 'dblclick'].forEach((type) => {
+        on(node, type, stopBubble);
+      });
+    }
+
+    function bindEvents() {
       on(host, DESTROY_EVENT, () => destroy());
 
-      on(wrap, 'pointerdown', onPointerDown);
-      on(wrap, 'pointermove', onPointerMove);
-      // onControlEnd runs first, so a finished hold blocks the Apple Pencil release step (onPenUp)
-      on(wrap, 'pointerup', onControlEnd);
-      on(wrap, 'pointerup', onPointerEnd);
-      on(wrap, 'pointerup', onPenUp);
-      on(wrap, 'pointercancel', onControlEnd);
-      on(wrap, 'pointercancel', onPointerEnd);
-      on(wrap, 'pointercancel', onPenCancel);
+      [wrap, pop, toast].forEach(bindSurface);
       on(wrap, 'lostpointercapture', onControlEnd);
       // A mouse is not captured on the close button: leaving it drops the long press (touch / pen are captured)
       on(wrap, 'pointerout', (e) => {
@@ -1751,20 +2282,10 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       });
       on(window, 'pointerup', onControlEnd, { capture: true, passive: true });
       on(window, 'pointercancel', onControlEnd, { capture: true, passive: true });
-      // touchmove is only blocked during an actual drag or scrub, so the pencil's micro-movements
-      // don't cancel the tap and swallow the click (touch-action: none already prevents scrolling)
-      on(wrap, 'touchmove', (e) => {
-        if (((drag && drag.moved) || (scrub && scrub.active)) && e.cancelable) e.preventDefault();
-        e.stopPropagation();
-      }, { passive: false });
-      on(wrap, 'contextmenu', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-      });
-      ['pointerdown', 'pointerup', 'touchstart', 'touchend', 'touchcancel', 'mousedown', 'mouseup', 'click', 'dblclick'].forEach((type) => {
-        on(wrap, type, stopBubble);
-      });
 
+      on(window, 'pointerdown', (e) => {
+        if (!isFromHost(e)) onPagePress();
+      }, { capture: true, passive: true });
       on(window, 'touchstart', onTouchStart, { capture: true, passive: true });
       on(window, 'touchmove', onTouchMove, { capture: true, passive: true });
       on(window, 'touchend', onTouchEnd, { capture: true, passive: false });
@@ -1772,14 +2293,14 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       on(window, 'wheel', onWheel, { capture: true, passive: true });
 
       on(document, 'visibilitychange', onVisibility);
-      on(window, 'pagehide', () => releaseWakeLock());
+      on(window, 'pagehide', onLeave);
 
       on(window, 'scroll', scheduleProgress, PASSIVE);
       on(window, 'resize', onResize);
       on(window, 'orientationchange', onOrientation);
       if (window.visualViewport) on(window.visualViewport, 'resize', onResize);
 
-      on(window, 'popstate', checkPath); // No hashchange listener: a #hash change is never a navigation
+      on(window, 'popstate', onPopState); // No hashchange listener: a #hash change is never a navigation
       hookHistory();
     }
 
@@ -1792,6 +2313,8 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       // Ends an active hold / scrub: cancels its repeat timer and saves a speed it changed (once)
       stopHold(true);
       stopScrub(true);
+      stopCountdown();
+      cancelResume();
 
       if (rafId) {
         try { cancelAnimationFrame(rafId); } catch (_) {}
