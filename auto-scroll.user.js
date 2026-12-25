@@ -20,17 +20,22 @@
   'use strict';
 
   // ---- Presence signal (every page, also in standby) ----
-  // A toolbar opened by the Shortcut or the bookmarklet asks with this event whether the userscript is installed
-  // (hasUserscriptSupport in the core); cancelling it means yes. Events reach every JavaScript world, so it does not
-  // matter whether the extension runs this script in the page's world or in an isolated one.
-  // One listener on window: no DOM access, no elements, no styles, no storage, nothing that runs by itself.
+  // A toolbar opened by the Shortcut or the bookmarklet asks with a ping event whether the userscript is installed
+  // (hasUserscriptSupport in the core). The answer is given twice, and either one will do: the ping is cancelled, and a
+  // pong event is sent back before the ping returns. Both go through `document`, the one object that all JavaScript
+  // worlds of a page share, so it does not matter whether the extension runs this script in the page's world or in an
+  // isolated one, nor whether a cancelled event is seen as cancelled in the other world.
+  // One listener on document: no DOM changes, no elements, no styles, no storage, nothing that runs by itself.
   try {
-    window.addEventListener("mwautoscroll:userscript", (e) => e.preventDefault());
+    document.addEventListener("safari-auto-scroll:ping", (e) => {
+      e.preventDefault();
+      document.dispatchEvent(new Event("safari-auto-scroll:pong"));
+    });
   } catch (_) {}
 
   // ---- Scenario A (whitelist): run only on sites where auto-open is enabled ----
   // Reads localStorage only. When auto-open is off, or storage is missing, blocked or invalid,
-  // this returns before touching the DOM: no Shadow DOM, no further event listeners, no mutations.
+  // this returns without touching the DOM: no Shadow DOM, no further event listeners, no mutations.
   // A record without a boolean `hasCustomized` is a v1.1 record, which never auto-opens.
   let autoOpen = false;
   try {
@@ -70,7 +75,8 @@
   const INSTANCE_KEY = '__mwAutoScrollInstance__';
   const HOST_TAG = 'mw-autoscroll-host';
   const DESTROY_EVENT = 'mwautoscroll:destroy';
-  const PRESENCE_EVENT = 'mwautoscroll:userscript'; // "Is the userscript here?" (see hasUserscriptSupport)
+  const PING_EVENT = 'safari-auto-scroll:ping'; // On document: "is the userscript here?" (see hasUserscriptSupport)...
+  const PONG_EVENT = 'safari-auto-scroll:pong'; // ...and the userscript's answer
   let instance = null;
 
   try {
@@ -171,9 +177,9 @@
     const RESUME_WATCH_MS = 300;           // Look for the new pathname this often after following the next link
     const RESUME_MIN_TRAVEL = 50;          // A resumed page must scroll this far before it can advance again
     const PASSIVE = { passive: true };
-    // README.md, "Option 3: Safari Userscript (Auto-Open per Site)": the setup steps, never the raw .user.js file.
-    // 35 is the number sign: a raw one breaks the bookmarklet URL. `npm run verify` checks that the heading exists.
-    const GUIDE_URL = 'https://github.com/nexxus61/safari-auto-scroll' + String.fromCharCode(35) + 'option-3-safari-userscript-auto-open-per-site';
+    // USERSCRIPT.md: the setup steps, never the raw .user.js file. A page of its own, because GitHub on phones and tablets
+    // (and its app) does not reliably scroll to a heading inside README.md. `npm run verify` checks that the file exists.
+    const GUIDE_URL = 'https://github.com/nexxus61/safari-auto-scroll/blob/main/USERSCRIPT.md';
 
     // ---- Auto-Next: what counts as a "next chapter" control ----
     // Matched against plainText(): lower case, no accents ("Sonraki Bölüm" -> "sonraki bolum"), no symbols around it.
@@ -659,17 +665,24 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     }
 
     // Can Auto-Open work on this page? Only the userscript opens the toolbar on page load, so: this is the userscript, or
-    // it runs next to this toolbar (Shortcut / bookmarklet). It then cancels our event, which changes nothing on the page.
-    // DOM events reach every JavaScript world and are dispatched synchronously, so this also works when Safari runs the
-    // two in isolated worlds that cannot see each other's variables. Asked again until it answers: it may load after us.
+    // it runs next to this toolbar (Shortcut / bookmarklet) and answers our ping, which changes nothing on the page.
+    // Safari may run the two in isolated JavaScript worlds, which share the DOM but no variables, and each have their own
+    // `window` and event objects. So both sides talk on `document`, and there are two answers, of which either one will
+    // do: a pong event, and the cancelled ping. Events are dispatched synchronously, so the answer is there right away
+    // and our pong listener is gone again. Asked again until there is an answer: the userscript may load after us.
     function hasUserscriptSupport() {
-      if (!userscriptFound) {
+      if (userscriptFound) return true;
+      const onPong = () => { userscriptFound = true; };
+      try {
+        document.addEventListener(PONG_EVENT, onPong, { once: true });
         try {
-          const ping = new CustomEvent(PRESENCE_EVENT, { cancelable: true });
-          window.dispatchEvent(ping);
-          userscriptFound = ping.defaultPrevented;
-        } catch (_) {}
-      }
+          const ping = new Event(PING_EVENT, { cancelable: true });
+          document.dispatchEvent(ping);
+          if (ping.defaultPrevented) userscriptFound = true;
+        } finally {
+          document.removeEventListener(PONG_EVENT, onPong);
+        }
+      } catch (_) {}
       return userscriptFound;
     }
 

@@ -8,14 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- **Setup guide for Auto-Open:** Auto-Open only works with the Userscript. When the toolbar is opened by the Shortcut or the bookmarklet and the Userscript isn't running on the page, the **Auto-Open** row now reads **`Requires Userscript`** and its switch stays off. A tap unfolds a small card below it with a **`Setup Guide ↗`** link to the installation steps in the README, and **`Got it`** to fold it again. The link opens in a new tab, and only when you tap it. **Auto-Next** and **Vertical Layout** work as before.
-- **Userscript detection:** the toolbar notices an installed Userscript even on sites where Auto-Open is off, and even if Safari runs the two in separate JavaScript worlds. For this, the Userscript leaves one silent event listener on each page; it still adds no elements or styles and stores nothing there. A Userscript of version 2.1.1 or older can't be detected and needs an update.
-- **Tests:** `npm run verify` covers all of this. `npm run e2e` (new) runs it in real Chromium on iPhone, iPad, and desktop screen sizes, and `npm run mutation` (new) checks that the tests notice when the code is broken.
+- **Setup guide for Auto-Open:** Auto-Open only works with the Userscript. When the toolbar is opened by the Shortcut or the bookmarklet and the Userscript isn't running on the page, the **Auto-Open** row now reads **`Requires Userscript`** and its switch stays off. A tap unfolds a small card below it with a **`Setup Guide ↗`** link to the installation steps, and **`Got it`** to fold it again. The link opens in a new tab, and only when you tap it. **Auto-Next** and **Vertical Layout** work as before.
+- **[`USERSCRIPT.md`](./USERSCRIPT.md):** a short, step-by-step guide to installing the Userscript and turning on Auto-Open, with notes for desktop browsers and troubleshooting. **`Setup Guide ↗`** opens this page and lands at the top of it. It doesn't rely on a link to a heading in the README, which GitHub on phones and tablets often doesn't scroll to.
+- **Userscript detection:** the toolbar notices an installed Userscript even on sites where Auto-Open is off, and even if Safari runs the two in separate JavaScript worlds. The toolbar sends a `safari-auto-scroll:ping` event on `document`, and the Userscript answers in two ways: it cancels the ping and sends back `safari-auto-scroll:pong`. Either answer is enough, so detection also works where a cancelled event isn't seen as cancelled in the other world. While there is no answer, the toolbar asks again each time you open **`⋯`**, so it notices a Userscript that loads later.
+- For this, the Userscript leaves one silent event listener on each page; it still adds no elements or styles and stores nothing there. The Userscript released with version 2.1.1 or earlier can't be detected and needs to be installed again.
+- **Tests:** `npm run verify` covers all of this, including isolated JavaScript worlds in which `preventDefault()` has no effect on the other side. `npm run e2e` (new) runs it in real Chromium on iPhone, iPad, and desktop screen sizes, and `npm run mutation` (new) checks that the tests notice when the code is broken.
 
 ### Changed
 
 - Without the Userscript, the dot on **`⋯`** shows only Auto-Next, and a long press on **✕** only closes the toolbar. An Auto-Open choice saved earlier is kept.
-- [`PRIVACY.md`](./PRIVACY.md) describes the link and the event listener.
+- [`PRIVACY.md`](./PRIVACY.md) describes the link, the event listener, and both events.
 
 ## [2.1.1] - 2026-12-23
 

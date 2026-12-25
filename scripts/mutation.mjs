@@ -14,29 +14,56 @@ import { join } from 'node:path';
 import { ROOT, SOURCE_FILE } from './build.mjs';
 
 const BUILD = 'scripts/build.mjs';
-const FILES = [SOURCE_FILE, 'scripts', 'package.json', 'package-lock.json', 'README.md', 'PRIVACY.md', 'TERMS.md', 'CHANGELOG.md', 'LICENSE'];
+const FILES = [SOURCE_FILE, 'scripts', 'package.json', 'package-lock.json', 'README.md', 'USERSCRIPT.md', 'PRIVACY.md', 'TERMS.md', 'CHANGELOG.md', 'LICENSE'];
 const SECTIONS = '3,7,18'; // The userscript's guards and presence signal; Auto-Open without the userscript
 const WORKERS = Math.max(2, Math.min(8, availableParallelism()));
 
+const PONG = `      document.dispatchEvent(new Event(\${JSON.stringify(pongEvent)}));
+`;
 const SIGNAL = `  try {
-    window.addEventListener(\${JSON.stringify(presenceEvent)}, (e) => e.preventDefault());
+    document.addEventListener(\${JSON.stringify(pingEvent)}, (e) => {
+      e.preventDefault();
+${PONG}    });
   } catch (_) {}
+`;
+// Around the ping in hasUserscriptSupport()
+const LISTEN = `        document.addEventListener(PONG_EVENT, onPong, { once: true });
+`;
+const CLEAN_UP = `        } finally {
+          document.removeEventListener(PONG_EVENT, onPong);
+        }
 `;
 
 // [what goes wrong, file, code, broken code]. The code must occur exactly once in the file.
 const MUTATIONS = [
   // ---- Presence check ----
-  ['the toolbar never asks for the userscript', SOURCE_FILE, 'if (!userscriptFound) {', 'if (false) {'],
-  ['every answer counts as yes', SOURCE_FILE, 'userscriptFound = ping.defaultPrevented;', 'userscriptFound = true;'],
-  ['the answer is read the wrong way round', SOURCE_FILE, 'userscriptFound = ping.defaultPrevented;', 'userscriptFound = !ping.defaultPrevented;'],
-  ['the return value of dispatchEvent is trusted', SOURCE_FILE, 'window.dispatchEvent(ping);\n          userscriptFound = ping.defaultPrevented;', 'userscriptFound = !window.dispatchEvent(ping);'],
-  ['the event cannot be cancelled', SOURCE_FILE, '{ cancelable: true }', '{}'],
+  ['the toolbar never asks for the userscript', SOURCE_FILE, '          document.dispatchEvent(ping);\n', ''],
+  ['the toolbar asks on window', SOURCE_FILE, 'document.dispatchEvent(ping);', 'window.dispatchEvent(ping);'],
+  ['the toolbar asks only once', SOURCE_FILE, 'if (userscriptFound) return true;', 'if (userscriptFound !== false) return userscriptFound === true;\n      userscriptFound = null;'],
+  ['the toolbar asks again although it knows', SOURCE_FILE, '      if (userscriptFound) return true;\n', ''],
+  ['everything counts as yes', SOURCE_FILE, 'if (ping.defaultPrevented) userscriptFound = true;', 'userscriptFound = true;'],
+  ['the cancelled ping is read the wrong way round', SOURCE_FILE, 'if (ping.defaultPrevented)', 'if (!ping.defaultPrevented)'],
+  ['the cancelled ping is ignored', SOURCE_FILE, '          if (ping.defaultPrevented) userscriptFound = true;\n', ''],
+  ['the cancelled ping overrules the pong', SOURCE_FILE, 'if (ping.defaultPrevented) userscriptFound = true;', 'userscriptFound = ping.defaultPrevented;'],
+  ['the return value of dispatchEvent is trusted', SOURCE_FILE, 'document.dispatchEvent(ping);\n          if (ping.defaultPrevented)', 'if (!document.dispatchEvent(ping))'],
+  ['the ping cannot be cancelled', SOURCE_FILE, '{ cancelable: true }', '{}'],
+  ['the pong is ignored', SOURCE_FILE, 'const onPong = () => { userscriptFound = true; };', 'const onPong = () => {};'],
+  ['the toolbar does not listen for the pong', SOURCE_FILE, LISTEN, ''],
+  ['the toolbar listens for the pong on window', SOURCE_FILE, LISTEN, LISTEN.replace('document', 'window')],
+  ['the pong listener stays when there is no answer', SOURCE_FILE, CLEAN_UP, '        } finally {}\n'],
+  ['the pong listener stays when dispatchEvent throws', SOURCE_FILE, CLEAN_UP, '          document.removeEventListener(PONG_EVENT, onPong);\n        } finally {}\n'],
+  ['the pong listener is not one-shot', SOURCE_FILE, ', { once: true });\n        try {', ');\n        try {'],
   ['the build flag is ignored', SOURCE_FILE, 'let userscriptFound = IS_USERSCRIPT;', 'let userscriptFound = false;'],
-  ['a blocked event breaks the toolbar', SOURCE_FILE, '          userscriptFound = ping.defaultPrevented;\n        } catch (_) {}', '          userscriptFound = ping.defaultPrevented;\n        } finally {}'],
+  ['a blocked event breaks the toolbar', SOURCE_FILE, `${CLEAN_UP}      } catch (_) {}`, `${CLEAN_UP}      } finally {}`],
   ['the flag stays false in the userscript', BUILD, "'$1const IS_USERSCRIPT = true;'", "'$1const IS_USERSCRIPT = false;'"],
   ['no presence signal', BUILD, SIGNAL, ''],
-  ['a passive signal, which cannot answer', BUILD, '(e) => e.preventDefault());', '(e) => e.preventDefault(), { passive: true });'],
-  ['the signal touches the document', BUILD, 'window.addEventListener(${JSON', 'document.addEventListener(${JSON'],
+  ['no pong', BUILD, PONG, ''],
+  ['the pong comes too late', BUILD, PONG, `      setTimeout(() => {\n${PONG}      }, 0);\n`],
+  ['the pong goes to window', BUILD, PONG, PONG.replace('document', 'window')],
+  ['the userscript does not cancel the ping', BUILD, '      e.preventDefault();\n', ''],
+  ['a passive signal, which cannot cancel', BUILD, `${PONG}    });`, `${PONG}    }, { passive: true });`],
+  ['the userscript answers only once', BUILD, `${PONG}    });`, `${PONG}    }, { once: true });`],
+  ['the userscript listens on window', BUILD, 'document.addEventListener(${JSON', 'window.addEventListener(${JSON'],
   ['the signal comes after the standby exit', BUILD, '  if (!autoOpen) return;\n', `  if (!autoOpen) return;\n${SIGNAL}`, SIGNAL],
   ['the signal is a global variable as well', BUILD, SIGNAL, `${SIGNAL}  window.__autoScrollUserscript__ = true;\n`],
   ['standby leaves an attribute on <html>', BUILD, SIGNAL, `${SIGNAL}  document.documentElement.setAttribute('data-auto-scroll', '');\n`],
@@ -70,8 +97,13 @@ const MUTATIONS = [
   ['Auto-Next is locked as well', SOURCE_FILE, '() => setAutoNext(!state.autoNext)', '() => { if (hasUserscriptSupport()) setAutoNext(!state.autoNext); }'],
 
   // ---- The link ----
-  ['a wrong anchor', SOURCE_FILE, "'option-3-safari-userscript-auto-open-per-site'", "'option-3-safari-userscript'"],
-  ['the README heading is renamed', 'README.md', '### Option 3: Safari Userscript (Auto-Open per Site)', '### Option 3: Safari Userscript'],
+  ['the link leads to the README', SOURCE_FILE, '/blob/main/USERSCRIPT.md', ''],
+  ['the link leads to a file that does not exist', SOURCE_FILE, '/blob/main/USERSCRIPT.md', '/blob/main/USERSCRIPTS.md'],
+  ['the link leads to an anchor again', SOURCE_FILE, "/blob/main/USERSCRIPT.md'", "/blob/main/USERSCRIPT.md' + String.fromCharCode(35) + 'install'"],
+  ['the guide loses a setup step', 'USERSCRIPT.md', '4. **Install it.**', '**Install it.**'],
+  ['the guide links another script', 'USERSCRIPT.md', '   https://raw.githubusercontent.com/nexxus61/safari-auto-scroll/main/auto-scroll.user.js\n', '   https://raw.githubusercontent.com/nexxus61/safari-auto-scroll/main/auto-scroll.js\n'],
+  ['the guide links a missing README heading', 'USERSCRIPT.md', './README.md#troubleshooting', './README.md#help'],
+  ['"Option 3" in the README no longer points to the guide', 'README.md', '[**Userscript Setup Guide**](./USERSCRIPT.md)', '**Userscript Setup Guide**'],
   ['the link opens in this tab', SOURCE_FILE, "target: '_blank'", "target: '_self'"],
   ['the link passes the opener', SOURCE_FILE, "rel: 'noopener noreferrer'", "rel: 'noreferrer'"],
   ['a press on the link is not recognized', SOURCE_FILE, "t.closest('button, a')", "t.closest('button')"],
