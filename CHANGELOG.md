@@ -6,17 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.1.2] - 2026-12-25
+
 ### Added
 
-- **Setup guide for Auto-Open:** Auto-Open only works with the Userscript. When the toolbar is opened by the Shortcut or the bookmarklet and the Userscript isn't running on the page, the **Auto-Open** row now reads **`Requires Userscript`** and its switch stays off. A tap unfolds a small card below it with a **`Setup Guide ↗`** link to the installation steps, and **`Got it`** to fold it again. The link opens in a new tab, and only when you tap it. **Auto-Next** and **Vertical Layout** work as before.
-- **[`USERSCRIPT.md`](./USERSCRIPT.md):** a short, step-by-step guide to installing the Userscript and turning on Auto-Open, with notes for desktop browsers and troubleshooting. **`Setup Guide ↗`** opens this page and lands at the top of it. It doesn't rely on a link to a heading in the README, which GitHub on phones and tablets often doesn't scroll to.
-- **Userscript detection:** the toolbar notices an installed Userscript even on sites where Auto-Open is off, and even if Safari runs the two in separate JavaScript worlds. The toolbar sends a `safari-auto-scroll:ping` event on `document`, and the Userscript answers in two ways: it cancels the ping and sends back `safari-auto-scroll:pong`. Either answer is enough, so detection also works where a cancelled event isn't seen as cancelled in the other world. While there is no answer, the toolbar asks again each time you open **`⋯`**, so it notices a Userscript that loads later.
-- For this, the Userscript leaves one silent event listener on each page; it still adds no elements or styles and stores nothing there. The Userscript released with version 2.1.1 or earlier can't be detected and needs to be installed again.
+- **Setup guide for Auto-Open:** Auto-Open only works with the Userscript. When the toolbar is opened by the Shortcut or the bookmarklet and the Userscript isn't running on the page, the **Auto-Open** row in **`⋯`** now reads **`Requires Userscript`** and its switch stays off. A tap unfolds a small card below it with a **`Setup Guide ↗`** link to the installation steps, and **`Got it`** to fold it again. The link opens in a new tab, and only when you tap it.
+- **[`USERSCRIPT.md`](./USERSCRIPT.md):** a short, step-by-step guide to installing the Userscript and turning on Auto-Open, with notes for desktop browsers and troubleshooting. **`Setup Guide ↗`** opens this page directly.
+- **Userscript detection:** the toolbar notices an installed Userscript even on sites where Auto-Open is off, and even if Safari (WebKit) runs the two in isolated JavaScript worlds. The toolbar sends a `safari-auto-scroll:ping` event on `document`, and the Userscript answers in two ways: it cancels the ping and sends back `safari-auto-scroll:pong`. Either answer is enough. While there is none, the toolbar asks again each time you open **`⋯`**, so it notices a Userscript that loads later.
+- **No changes to the page:** for the detection, the Userscript leaves one silent event listener on each page. On sites without Auto-Open it still adds no elements or styles and stores nothing.
 - **Tests:** `npm run verify` covers all of this, including isolated JavaScript worlds in which `preventDefault()` has no effect on the other side. `npm run e2e` (new) runs it in real Chromium on iPhone, iPad, and desktop screen sizes, and `npm run mutation` (new) checks that the tests notice when the code is broken.
 
 ### Changed
 
-- Without the Userscript, the dot on **`⋯`** shows only Auto-Next, and a long press on **✕** only closes the toolbar. An Auto-Open choice saved earlier is kept.
+- **Without the Userscript, your choices are kept:** a saved Auto-Open choice stays as it is, and **Auto-Next** and **Vertical Layout** work as before. The dot on **`⋯`** then shows only Auto-Next, and a long press on **✕** only closes the toolbar.
+- **The Userscript needs this update, too:** the toolbar can't detect versions older than 2.1.2. Extensions with auto-update turned on install it by themselves; otherwise, [install the script again](./USERSCRIPT.md).
 - [`PRIVACY.md`](./PRIVACY.md) describes the link, the event listener, and both events.
 
 ## [2.1.1] - 2026-12-23
@@ -108,6 +111,8 @@ First release published in this repository: the Apple Shortcut source ([`auto-sc
 
 Versions before 1.1 predate this repository's history and are not recorded here.
 
+[Unreleased]: https://github.com/nexxus61/safari-auto-scroll/compare/v2.1.2...main
+[2.1.2]: https://github.com/nexxus61/safari-auto-scroll/compare/v2.1.1...v2.1.2
 [2.1.1]: https://github.com/nexxus61/safari-auto-scroll/compare/a04a4b4...main
 [2.1.0]: https://github.com/nexxus61/safari-auto-scroll/compare/8cf0b1a...a04a4b4
 [2.0.0]: https://github.com/nexxus61/safari-auto-scroll/compare/1d9a96b...8cf0b1a

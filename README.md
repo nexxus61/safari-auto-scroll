@@ -1,24 +1,30 @@
 # Auto-Scroll for Safari
 
-[![Version v2.1.1](https://img.shields.io/badge/version-v2.1.1-0A84FF)](./CHANGELOG.md)
+[![Version v2.1.2](https://img.shields.io/badge/version-v2.1.2-0A84FF)](./CHANGELOG.md)
 [![iOS 16+ and iPadOS 16+](https://img.shields.io/badge/iOS%20%7C%20iPadOS-16%2B-000000?logo=apple)](#requirements)
 [![License: MIT](https://img.shields.io/badge/license-MIT-34C759)](./LICENSE)
 [![RoutineHub #27329](https://img.shields.io/badge/RoutineHub-%2327329-FF9F0A)](https://routinehub.co/shortcut/27329/)
 
 A floating, frosted-glass auto-scroll toolbar for **Safari on iOS & iPadOS**, built for vertical manhwa, webtoons, and long articles. The toolbar is 100% local JavaScript: no tracking, no analytics, and no network requests from the page. *(The optional Shortcut's weekly update check is the only network request. It is anonymous and is explained under [Privacy](#privacy).)*
 
-> **Current version: v2.1.1** (December 23, 2026) · [What's new](#whats-new-in-v211) · [Install](#installation) · [Controls](#controls--gestures) · [Privacy](#privacy) · [Changelog](./CHANGELOG.md)
+> **Current version: v2.1.2** (December 25, 2026) · [What's new](#whats-new-in-v212) · [Install](#installation) · [Controls](#controls--gestures) · [Privacy](#privacy) · [Changelog](./CHANGELOG.md)
 >
 > **Get the Shortcut on RoutineHub:** [Auto-Scroll #27329](https://routinehub.co/shortcut/27329/)
 
-## What's New in v2.1.1
+## What's New in v2.1.2
+
+- **Help with Auto-Open:** Auto-Open needs the Userscript. If you open the toolbar with the Shortcut or the Bookmarklet and the Userscript isn't running, the switch in **`⋯`** now reads **`Requires Userscript`**. Tap it for a short note with **`Setup Guide ↗`** and **`Got it`**.
+- **New setup guide:** **`Setup Guide ↗`** opens [`USERSCRIPT.md`](./USERSCRIPT.md), a short step-by-step guide made for iPhone and iPad.
+- **Userscript detection:** The toolbar notices the Userscript on every site it runs on, even when Safari keeps the two in separate JavaScript worlds. No elements or styles are added to the page for this.
+- **Your choices stay:** Without the Userscript, a saved Auto-Open choice is kept, and **Auto-Next** works as before.
+
+**Using the Userscript?** Update it to v2.1.2 as well: the toolbar can't detect older versions. With auto-update turned on, your extension does this for you. Otherwise, [install it again](./USERSCRIPT.md).
+
+### Also new in v2.1
 
 - **New mini pill:** The collapsed toolbar is now a slim, vertical frosted-glass pill with two buttons. **Play / Pause** with the live progress ring is on top and works right there, without opening the toolbar. A compact **Expand** button is below. Drag the pill from anywhere to move it.
 - **One-row toolbar on iPhone:** On narrow screens the toolbar is now a single slim row that never wraps. **Slow / Normal / Fast** moved into the **`⋯`** popover there. The iPad toolbar is unchanged.
 - **Apple Pencil fix:** Apple Pencil taps on the collapsed toolbar no longer get lost while the page scrolls at **Fast `2.0x`** or more. The page now also stands still while you press a toolbar button.
-
-### Also new in v2.1
-
 - **Simpler toolbar with a `⋯` settings popover:** The **Pin** and **Layout** buttons are gone from the toolbar. One **`⋯`** button opens a frosted-glass card with three switches for the current site: **Auto-Open** (formerly Pin), **Auto-Next**, and **Vertical Layout**. A small blue dot on **`⋯`** shows that Auto-Open or Auto-Next is on.
 - **Auto-Next Chapter:** At the end of a chapter, the toolbar finds the site's own "next chapter" link and shows a 5-second countdown (**`Next in 5s`**). Tap **`Now`** to skip the wait, or **`✕`**, the page, or any toolbar button to cancel. Off by default.
 - **Auto-Resume:** After an automatic chapter change, scrolling continues by itself once the new page has settled (about 1 second).
@@ -102,7 +108,7 @@ Recommended for most users. Install it from **[RoutineHub #27329](https://routin
 
 *Tip: Add **Auto-Scroll** to your Share Sheet **Favorites** (**Edit Actions**) for faster access.*
 
-**Built-in weekly update check.** After the toolbar launches, the Shortcut checks whether 7 days have passed since its last check. It keeps the date of that check in `iCloud Drive/Shortcuts/AutoScroll-LastCheck.txt`. If 7+ days have passed, or the file doesn't exist yet, it saves today's date and sends one anonymous request to RoutineHub's public API. If a version other than `2.1.1` is available, you'll see the release notes and a 1-tap **Install Update** button. Nothing about you, your device, or the pages you read is sent. The Shortcuts app may ask you once to allow the connection to `routinehub.co`. Details are in [`PRIVACY.md`](./PRIVACY.md).
+**Built-in weekly update check.** After the toolbar launches, the Shortcut checks whether 7 days have passed since its last check. It keeps the date of that check in `iCloud Drive/Shortcuts/AutoScroll-LastCheck.txt`. If 7+ days have passed, or the file doesn't exist yet, it saves today's date and sends one anonymous request to RoutineHub's public API. If a version other than `2.1.2` is available, you'll see the release notes and a 1-tap **Install Update** button. Nothing about you, your device, or the pages you read is sent. The Shortcuts app may ask you once to allow the connection to `routinehub.co`. Details are in [`PRIVACY.md`](./PRIVACY.md).
 
 ### Option 2: 1-Tap Bookmarklet
 
@@ -217,7 +223,7 @@ Read the full, precise policy, including how to delete all stored data, in **[`P
 - **Nothing happens:** Turn off Reader View and make sure JavaScript is on (**Settings → Apps → Safari → Advanced → JavaScript**). For the Shortcut, check that **Allow Running Scripts** is on.
 - **Bookmarklet does nothing on one site:** The site probably blocks bookmarklets with a strict CSP. Use the [Apple Shortcut](#option-1-apple-shortcut-recommended) there.
 - **Userscript doesn't open the toolbar:** It only opens on sites with Auto-Open. Open the toolbar there once with the Shortcut or Bookmarklet, tap **`⋯`**, turn on **Auto-Open** (`Auto On`), then reload. Also check that the extension is allowed on **All Websites**.
-- **Auto-Open says `Requires Userscript`:** The toolbar can't find the Userscript on this page. Follow the [setup guide](./USERSCRIPT.md), then reload the page. If it is already installed, check that the extension is on and allowed on **All Websites**, and install the script again: older copies can't be detected. A choice you saved earlier is kept.
+- **Auto-Open says `Requires Userscript`:** The toolbar can't find the Userscript on this page. Follow the [setup guide](./USERSCRIPT.md), then reload the page. If it is already installed, check that the extension is on and allowed on **All Websites**, and install the script again: versions older than 2.1.2 can't be detected. A choice you saved earlier is kept.
 - **Where did Pin and Layout go?** Both are in the **`⋯`** settings now, as **Auto-Open** and **Vertical Layout**. Your saved choices are kept.
 - **Auto-Next only shows `End`:** The page has no next link the toolbar can safely follow (see [Auto-Next & Auto-Resume](#auto-next--auto-resume)). On the last chapter, this is expected.
 - **The next chapter opens, but the toolbar is gone:** The site reloads the page for each chapter. Use the [Userscript](#option-3-safari-userscript-auto-open-per-site) with **Auto-Open** turned on.

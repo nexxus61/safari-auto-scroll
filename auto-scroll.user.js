@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Auto-Scroll for Safari
 // @namespace    https://github.com/nexxus61/safari-auto-scroll
-// @version      2.1.1
+// @version      2.1.2
 // @description  Floating frosted-glass auto-scroll toolbar for Safari on iOS & iPadOS with per-site auto-open.
 // @author       Nexxus
 // @match        *://*/*
@@ -71,7 +71,7 @@
   // true only inside auto-scroll.user.js. Rewritten by scripts/build.mjs like the line above.
   const IS_USERSCRIPT = true;
 
-  const VERSION = '2.1.1'; // Same as package.json (checked by `npm run verify`)
+  const VERSION = '2.1.2'; // Same as package.json (checked by `npm run verify`)
   const INSTANCE_KEY = '__mwAutoScrollInstance__';
   const HOST_TAG = 'mw-autoscroll-host';
   const DESTROY_EVENT = 'mwautoscroll:destroy';

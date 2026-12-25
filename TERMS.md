@@ -1,6 +1,6 @@
 # Terms of Use
 
-**Auto-Scroll for Safari**, version 2.1.1. Effective date: **December 21, 2026**.
+**Auto-Scroll for Safari**, version 2.1.2. Effective date: **December 21, 2026**.
 
 These Terms of Use ("Terms") explain, in plain English, the conditions for using Auto-Scroll for Safari (the "Software"). This includes the core script (`auto-scroll.js`), the bookmarklet (`bookmarklet.js`), the Safari Userscript (`auto-scroll.user.js`), and the Apple Shortcut published on [RoutineHub (#27329)](https://routinehub.co/shortcut/27329/). By installing or using the Software, you agree to these Terms.
 

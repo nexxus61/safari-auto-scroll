@@ -23,13 +23,13 @@
 //  10. v2.1.1, run against all three files: collapsed mini pill (Play / Pause and Expand, dragging, edges, dimming),
 //      scroll freeze while the UI is pressed, Apple Pencil taps at 2.0x-10.0x (jitter, lagging positions,
 //      pointercancel, no double firing), no redundant progress writes
-//  11. Auto-Open without the userscript, run against the Shortcut and bookmarklet files: the presence check (ping and
-//      pong on document; same and isolated JavaScript worlds, also when preventDefault() does not reach the other world;
-//      no listener left behind), "Requires Userscript" row, setup guide card (unfolding, placement, reliable link taps,
-//      USERSCRIPT.md), saved autoOpen kept, Auto-Next unaffected
-//  12. v2.1.1 release readiness: versions in sync, auto-update URLs point at the published raw file,
+//  11. v2.1.2, Auto-Open without the userscript, run against the Shortcut and bookmarklet files: the presence check
+//      (ping and pong on document; same and isolated JavaScript worlds, also when preventDefault() does not reach the
+//      other world; no listener left behind), "Requires Userscript" row, setup guide card (unfolding, placement, reliable
+//      link taps, USERSCRIPT.md), saved autoOpen kept, Auto-Next unaffected
+//  12. v2.1.2 release readiness: versions in sync, auto-update URLs point at the published raw file,
 //      no network APIs or remote URLs in the in-page JavaScript, settings stored in localStorage only
-//      (sessionStorage: the Auto-Resume flag), README / PRIVACY / TERMS / CHANGELOG document v2.1.1, links resolve
+//      (sessionStorage: the Auto-Resume flag), README / PRIVACY / TERMS / CHANGELOG document v2.1.2, links resolve
 //
 // Usage: npm run verify     (Node built-ins + terser only)
 //        npm run e2e        the same three files in real Chromium (scripts/e2e.mjs)
@@ -48,7 +48,7 @@ const BOOKMARKLET_PREFIX = 'javascript:';
 const RESUME_KEY = 'mwAutoScroll.resume';
 const PING_EVENT = 'safari-auto-scroll:ping';
 const PONG_EVENT = 'safari-auto-scroll:pong';
-const RELEASE_VERSION = '2.1.1';
+const RELEASE_VERSION = '2.1.2';
 const USERSCRIPT_RAW_URL = 'https://raw.githubusercontent.com/nexxus61/safari-auto-scroll/main/auto-scroll.user.js';
 const GUIDE_FILE = 'USERSCRIPT.md';
 const GUIDE_URL = 'https://github.com/nexxus61/safari-auto-scroll/blob/main/USERSCRIPT.md';
@@ -4661,7 +4661,7 @@ async function main() {
     });
   }
 
-  section('18. Runtime: Auto-Open without the userscript (Shortcut / bookmarklet only): presence check and setup guide');
+  section('18. Runtime: v2.1.2 Auto-Open without the userscript (Shortcut / bookmarklet only): presence check and setup guide');
   const ALONE = { userscript: false };
   // What the Auto-Open row shows, and whether the More button has its dot
   const row = (tb) => ({
@@ -5365,6 +5365,10 @@ async function main() {
     assert(fields.includes('autoNext'), `record without autoNext: ${fields}`);
     assert(!missing.length, `missing: ${missing.join(', ')}`);
   });
+  await check(`README.md and PRIVACY.md describe the Shortcut's update check for version ${RELEASE_VERSION}`, () => {
+    assert(readme.includes(`If a version other than \`${RELEASE_VERSION}\` is available`), 'README.md names another version');
+    assert(read('PRIVACY.md').includes(`reported by RoutineHub differs from \`${RELEASE_VERSION}\``), 'PRIVACY.md names another version');
+  });
   await check(`TERMS.md and PRIVACY.md name version ${RELEASE_VERSION} in their header`, () => {
     for (const file of ['TERMS.md', 'PRIVACY.md']) {
       const header = read(file).split('\n').slice(0, 4).join('\n');
@@ -5385,13 +5389,15 @@ async function main() {
       assert(!stale, `${file} is out of date: ${stale && stale[0]}`);
     }
   });
-  await check(`CHANGELOG.md has a dated ${RELEASE_VERSION} entry on top (after [Unreleased]) with Changed and Fixed, and a link for it`, () => {
+  await check(`CHANGELOG.md has a dated ${RELEASE_VERSION} entry on top (after [Unreleased]) with Added and Changed, and links for both`, () => {
     const changelog = read('CHANGELOG.md');
     const entries = changelog.split(/^## (?=\[)/m).slice(1).filter((entry, i) => i > 0 || !entry.startsWith('[Unreleased]\n'));
     const latest = entries[0] || '';
     assert(new RegExp(`^\\[${RELEASE_VERSION.replace(/\./g, '\\.')}\\] - \\d{4}-\\d{2}-\\d{2}\\n`).test(latest), `the first entry is ${JSON.stringify(latest.split('\n')[0])}`);
-    for (const heading of ['### Changed', '### Fixed']) assert(latest.includes(`\n${heading}\n`), `${heading} is missing`);
-    assert(changelog.includes(`\n[${RELEASE_VERSION}]: https://github.com/`), 'no link reference for the version');
+    for (const heading of ['### Added', '### Changed']) assert(latest.includes(`\n${heading}\n`), `${heading} is missing`);
+    for (const link of [`[Unreleased]: ${pkg.homepage}/compare/v${RELEASE_VERSION}...main`, `[${RELEASE_VERSION}]: ${pkg.homepage}/compare/`]) {
+      assert(changelog.includes(`\n${link}`), `no link reference ${link}`);
+    }
   });
 
   console.log(`\n${failures ? 'FAILED' : 'OK'}: ${passes} passed, ${failures} failed${only.length ? ` (only sections ${only.join(', ')})` : ''}`);

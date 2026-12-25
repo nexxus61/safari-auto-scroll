@@ -1,6 +1,6 @@
 # Privacy Policy
 
-**Auto-Scroll for Safari**, version 2.1.1. Effective date: **December 25, 2026**.
+**Auto-Scroll for Safari**, version 2.1.2. Effective date: **December 25, 2026**.
 
 This policy explains exactly what Auto-Scroll for Safari stores and which network requests it makes. It covers the three ways to run it: the core script (`auto-scroll.js` / `bookmarklet.js`), the Apple Shortcut on RoutineHub, and the Safari Userscript (`auto-scroll.user.js`).
 
@@ -57,7 +57,7 @@ The Shortcut ([routinehub.co/shortcut/27329](https://routinehub.co/shortcut/2732
 
   `https://routinehub.co/api/v1/shortcuts/27329/versions/latest`
 
-  If the latest version reported by RoutineHub differs from `2.1.1`, the Shortcut shows the release notes and an **Install Update** option. That option opens `https://routinehub.co/download/[id]` only if you tap it, where `[id]` is the download ID returned by RoutineHub.
+  If the latest version reported by RoutineHub differs from `2.1.2`, the Shortcut shows the release notes and an **Install Update** option. That option opens `https://routinehub.co/download/[id]` only if you tap it, where `[id]` is the download ID returned by RoutineHub.
 - **Nothing about you is sent.** The request contains no personal information, browsing history, page URLs, page content, settings, or device identifiers. Its URL is the same for every user. Like any HTTP request, it reaches RoutineHub's servers with standard network information, such as your IP address and the Shortcuts app's default user-agent string. **RoutineHub's own privacy policy** applies to how RoutineHub handles that request.
 - **You stay in control.** You can open the Shortcut in the **Shortcuts** app at any time to inspect the update-check actions, or remove them. The toolbar works the same without them.
 
