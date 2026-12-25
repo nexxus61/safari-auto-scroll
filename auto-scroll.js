@@ -11,7 +11,7 @@
   // true only inside auto-scroll.user.js. Rewritten by scripts/build.mjs like the line above.
   const IS_USERSCRIPT = false;
 
-  const VERSION = '2.1.1'; // Same as package.json (checked by `npm run verify`)
+  const VERSION = '2.1.2'; // Same as package.json (checked by `npm run verify`)
   const INSTANCE_KEY = '__mwAutoScrollInstance__';
   const HOST_TAG = 'mw-autoscroll-host';
   const DESTROY_EVENT = 'mwautoscroll:destroy';

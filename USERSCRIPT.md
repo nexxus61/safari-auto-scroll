@@ -29,7 +29,7 @@ That's it. From now on the toolbar opens on every visit to that site. It starts 
 
 - **Reload the page.** Pages that were open before you installed or turned on the Userscript don't have it yet.
 - **Check the extension.** It must be turned on and allowed on **All Websites** (section 1, step 2).
-- **Install the script again** (section 1, steps 3–5). The toolbar can't detect older copies of the Userscript.
+- **Install the script again** (section 1, steps 3–5). The toolbar can't detect a Userscript older than version 2.1.2.
 
 ## On a computer
 
