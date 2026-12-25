@@ -1,10 +1,10 @@
 # Privacy Policy
 
-**Auto-Scroll for Safari**, version 2.1.1. Effective date: **December 23, 2026**.
+**Auto-Scroll for Safari**, version 2.1.1. Effective date: **December 25, 2026**.
 
 This policy explains exactly what Auto-Scroll for Safari stores and which network requests it makes. It covers the three ways to run it: the core script (`auto-scroll.js` / `bookmarklet.js`), the Apple Shortcut on RoutineHub, and the Safari Userscript (`auto-scroll.user.js`).
 
-**Short version:** The toolbar runs entirely on your device and collects nothing. The only network requests are (1) the Apple Shortcut's anonymous update check, at most once every 7 days, and (2) script updates that your userscript extension may fetch from GitHub, if you turned that on. If you turn on Auto-Next for a site, Safari also opens that site's next chapter for you, like a tap on its link.
+**Short version:** The toolbar runs entirely on your device and collects nothing. The only network requests are (1) the Apple Shortcut's anonymous update check, at most once every 7 days, and (2) script updates that your userscript extension may fetch from GitHub, if you turned that on. If you turn on Auto-Next for a site, Safari also opens that site's next chapter for you, like a tap on its link. The toolbar's one link to GitHub, **`Setup Guide ↗`**, opens only when you tap it.
 
 ## At a Glance
 
@@ -20,7 +20,8 @@ There is no server, account, cookie, analytics, telemetry, advertising, crash re
 
 The core script runs 100% locally in Safari, on the page you are reading. The Apple Shortcut runs this same script, and the Userscript contains it.
 
-- **Zero network requests.** The script never calls `fetch`, `XMLHttpRequest`, `WebSocket`, `sendBeacon`, or any other network API. It doesn't load images, fonts, or other remote resources. The only URL in its code is the SVG namespace identifier `http://www.w3.org/2000/svg`, which is a fixed name used to draw icons and is never requested. The repository's `npm run verify` checks automatically that the shipped files contain no network APIs and no other URLs.
+- **Zero network requests.** The script never calls `fetch`, `XMLHttpRequest`, `WebSocket`, `sendBeacon`, or any other network API. It doesn't load images, fonts, or other remote resources. Its code contains only two URLs: the SVG namespace identifier `http://www.w3.org/2000/svg`, which is a fixed name used to draw icons and is never requested, and the address of the setup guide described next. The repository's `npm run verify` checks automatically that the shipped files contain no network APIs and no other URLs.
+- **One link, opened only by you.** If you tap **Auto-Open** while the Userscript isn't running on the page, the toolbar shows a short note with a **`Setup Guide ↗`** link to this project's README on GitHub (`https://github.com/nexxus61/safari-auto-scroll`). Showing the note loads nothing. Only if you tap the link does Safari open that page in a new tab, like any other link. It is opened without a referrer, so GitHub isn't told which page you came from. **GitHub's privacy policy** applies to your visit there.
 - **No analytics, telemetry, or personal data.** The script does not collect or transmit the page's content, your browsing history, or anything that identifies you or your device. What the optional Auto-Next feature looks at and keeps for a moment is described below, and it stays on your device.
 - **Auto-Next opens the site's own link.** Auto-Next is off by default. If you turn it on for a site, then at the end of a chapter the script looks through the page's links and buttons, on your device, for the one that leads to the next chapter, and opens it after a 5-second countdown you can cancel. Safari then loads that page as if you had tapped the link yourself. Links to other websites are never followed, and nothing about the page is sent anywhere. The only thing kept is the short-lived flag described below.
 - **Local preferences only.** Settings are saved in the browser's `localStorage` under a single key, `mwAutoScroll.v1`. `localStorage` is per origin, so each website has its own separate record. The record contains only:
@@ -64,7 +65,8 @@ The Shortcut ([routinehub.co/shortcut/27329](https://routinehub.co/shortcut/2732
 
 The Userscript is the core script plus a small guard, and it runs 100% locally.
 
-- **Sites without Auto-Open:** On every page, the script reads only its own `mwAutoScroll.v1` key from `localStorage`. If Auto-Open isn't turned on for that site, it stops immediately, without looking at `sessionStorage`. It adds no UI or event listeners and makes no changes to the page.
+- **Sites without Auto-Open:** On every page, the script reads only its own `mwAutoScroll.v1` key from `localStorage`. If Auto-Open isn't turned on for that site, it stops immediately, without looking at `sessionStorage`. It adds no UI, elements, or styles, stores nothing, and makes no changes to the page.
+- **One presence signal:** On every page, the script also leaves one event listener that does nothing by itself. When you open the toolbar with the Shortcut or the bookmarklet, the toolbar asks "is the Userscript here?" with an event inside the page, and the listener answers yes. That is how the toolbar knows whether **Auto-Open** can work. The question and the answer carry no data and never leave the page. A website that knows this event could ask the same question, and would learn only that the Userscript is installed.
 - **Sites with Auto-Open:** It opens the toolbar exactly as described in Section 1. No network requests, the same local preferences, and the same Auto-Resume flag.
 - **Script updates from GitHub:** The script's metadata contains `@updateURL` and `@downloadURL` headers pointing to
   `https://raw.githubusercontent.com/nexxus61/safari-auto-scroll/main/auto-scroll.user.js`.
@@ -76,7 +78,7 @@ The Userscript is the core script plus a small guard, and it runs 100% locally.
 Auto-Scroll for Safari is not affiliated with any of the services below. Each one handles data under its own privacy policy:
 
 - **RoutineHub:** hosts the Shortcut and answers the weekly update check.
-- **GitHub:** hosts this repository and serves the userscript file and its updates (`raw.githubusercontent.com`).
+- **GitHub:** hosts this repository, including the README that **`Setup Guide ↗`** opens, and serves the userscript file and its updates (`raw.githubusercontent.com`).
 - **Apple:** Safari, the Shortcuts app, and iCloud Drive.
 - **Userscripts / Stay:** third-party Safari extensions that run the Userscript.
 

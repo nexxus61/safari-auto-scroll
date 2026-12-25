@@ -48,7 +48,7 @@ See the full list in the [Changelog](./CHANGELOG.md).
 **Toolbar**
 
 - **Reading progress:** Live progress bar along the edge of the expanded toolbar and a progress ring on the mini pill. It only updates when the page actually scrolls, so it uses no battery while idle, and lazy-loaded images don't make it jump.
-- **Settings popover (`⋯`):** Three switches for the current site: **Auto-Open**, **Auto-Next**, and **Vertical Layout**. It opens on whichever side of the toolbar has room, and closes when you tap outside it, tap **`⋯`** again, drag the toolbar, or collapse it.
+- **Settings popover (`⋯`):** Three switches for the current site: **Auto-Open** (needs the Userscript), **Auto-Next**, and **Vertical Layout**. It opens on whichever side of the toolbar has room, and closes when you tap outside it, tap **`⋯`** again, drag the toolbar, or collapse it.
 - **Adaptive layout:** On screens up to 500 px wide (iPhone in portrait), the toolbar is one compact row. It also follows your screen orientation automatically. Use the **Vertical Layout** switch to choose a layout yourself.
 - **Mini pill:** Collapse the toolbar into a slim, vertical pill (52 × 86 px, or 46 × 78 px on iPhone in portrait) that hugs the edge of the screen. Its top half plays and pauses and shows the progress ring; its bottom half expands the toolbar again without changing playback.
 - **Touch & Apple Pencil:** Full touch, **Apple Pencil**, and **Apple Pencil Pro** support at every speed. Scrolling holds still while you press a button, so your target doesn't move.
@@ -59,8 +59,9 @@ See the full list in the [Changelog](./CHANGELOG.md).
 **Auto-Open (Userscript)**
 
 - **Auto-Open switch (`Auto On`):** Opens the toolbar automatically on future visits to that site.
+- **Built-in setup help:** Without the Userscript, the switch stays off and reads **`Requires Userscript`**. Tap it for a short note with a **`Setup Guide ↗`** link to the [installation steps](#option-3-safari-userscript-auto-open-per-site).
 - **Long-press ✕ (`Auto Off`):** Turns Auto-Open off for the site and closes the toolbar.
-- **Silent Start:** On sites without Auto-Open, the userscript doesn't touch the page at all. Auto-opened toolbars start **paused**, except right after an automatic chapter change ([Auto-Resume](#auto-next--auto-resume)). On an Auto-Open site you haven't adjusted yet, the toolbar appears as a dimmed mini pill.
+- **Silent Start:** On sites without Auto-Open, the userscript changes nothing on the page: no UI, no styles, no storage. Auto-opened toolbars start **paused**, except right after an automatic chapter change ([Auto-Resume](#auto-next--auto-resume)). On an Auto-Open site you haven't adjusted yet, the toolbar appears as a dimmed mini pill.
 - **SPA tracking:** Detects `pathname` changes on single-page apps and resets reading progress between chapters. `#hash` and `?query` changes are ignored.
 
 **Auto-Next (all versions)**
@@ -87,7 +88,7 @@ See the full list in the [Changelog](./CHANGELOG.md).
 | **Updates** | Built-in weekly check (RoutineHub) | Manual: copy the new code again | Through your extension (`@updateURL`) |
 | **Setup** | Allow Running Scripts | One bookmark | Userscripts or Stay extension |
 
-All three options share the same per-site settings, so you can mix them freely. For example, use the Shortcut or Bookmarklet to turn on **Auto-Open** for a site, and let the Userscript open it from then on.
+All three options share the same per-site settings, so you can mix them freely. For example, once the Userscript is installed, use the Shortcut or Bookmarklet to turn on **Auto-Open** for a site, and let the Userscript open it from then on.
 
 ### Option 1: Apple Shortcut (Recommended)
 
@@ -125,17 +126,18 @@ Best for frequent readers. The toolbar opens by itself on the reading sites you 
 3. In Safari, open the raw script URL:
    `https://raw.githubusercontent.com/nexxus61/safari-auto-scroll/main/auto-scroll.user.js`
 4. Tap the extensions icon in Safari's address bar, choose **Userscripts** or **Stay**, and confirm **Install**.
+5. Reload the pages you already have open. The Userscript only runs on pages that are loaded after it was installed.
 
 **Turn Auto-Open on or off for a site:**
 
 1. Open the toolbar on that site once with the **Shortcut** or the **Bookmarklet**. The userscript stays silent on sites without Auto-Open.
-2. Tap **`⋯`** and turn on **Auto-Open**. The speed label briefly shows **`Auto On`**.
+2. Tap **`⋯`** and turn on **Auto-Open**. The speed label briefly shows **`Auto On`**. *(If it reads **`Requires Userscript`**, the Userscript isn't running on this page: see [Troubleshooting](#troubleshooting).)*
 3. From now on, the toolbar opens automatically every time you visit that site or move to another chapter.
 4. To turn it off, switch **Auto-Open** off again (**`Auto Off`**), or **long-press ✕** (about 0.65 s) to turn it off and close in one step. A normal tap on **✕** only closes the toolbar on the current page.
 
 **Silent Start:**
 
-- **Sites without Auto-Open:** The userscript reads the saved setting for the site and exits right away, without adding any UI, listeners, or changes to the page.
+- **Sites without Auto-Open:** The userscript reads the saved setting for the site and exits right away, without adding any UI or styles or changing the page. All it leaves behind is one silent listener, so that a toolbar opened by the Shortcut or Bookmarklet can tell that the Userscript is installed.
 - **Sites with Auto-Open:** The toolbar starts **paused**, so it never scrolls until you press play. The only exception is a page that Auto-Next itself opened less than 15 seconds ago ([Auto-Resume](#auto-next--auto-resume)). If you haven't adjusted anything on that site yet, it appears as a dimmed mini pill. After that, it reopens exactly as you left it (expanded or collapsed, position, speed, layout).
 
 **SPA tracking:** Many reader sites switch chapters without reloading the page. The toolbar detects real page changes (`pathname`) and then pauses, finds the new scroll area, and resets reading progress. `#hash` and `?query` changes are ignored.
@@ -183,7 +185,7 @@ For a fully hands-free series on a normal site, install the [Userscript](#option
 | **`-` / `+` (press and hold)** | Repeat continuously; the repeat speeds up the longer you hold. |
 | **Drag the speed label** | Scrub the speed: right = faster, left = slower (vertical layout: up = faster, down = slower). |
 | **`⋯`** | Open or close the settings for this site. A blue dot means Auto-Open or Auto-Next is on. |
-| **`⋯` → Auto-Open** | Open the toolbar automatically on this site (`Auto On` / `Auto Off`; used by the Userscript). |
+| **`⋯` → Auto-Open** | Open the toolbar automatically on this site (`Auto On` / `Auto Off`). Without the Userscript it reads `Requires Userscript`, and a tap shows or hides a short setup guide. |
 | **`⋯` → Auto-Next** | Go to the next chapter at the end of the page (`Next On` / `Next Off`). |
 | **`⋯` → Vertical Layout** | Switch between the vertical and horizontal layouts. |
 | **Collapse** | Shrink the toolbar into the mini pill. |
@@ -191,7 +193,7 @@ For a fully hands-free series on a normal site, install the [Userscript](#option
 | **Mini pill: expand** (bottom) | Open the full toolbar again. Scrolling continues or stays paused, as it was. |
 | **Drag the toolbar's handle / the mini pill** | Move it anywhere on screen. The mini pill can be dragged from either button. |
 | **✕ (tap)** | Close the toolbar on this page. |
-| **✕ (long-press, ~0.65 s)** | Turn Auto-Open off for this site (`Auto Off`) and close. |
+| **✕ (long-press, ~0.65 s)** | Turn Auto-Open off for this site (`Auto Off`) and close. Without the Userscript it only closes, and your saved choice is kept. |
 | **Countdown toast: `Now` / ✕** | Go to the next chapter at once / stay on this page. |
 
 The toolbar and the mini pill dim to 25% after 3.5 seconds of inactivity (not while the settings are open). Touch to bring them back; a tap on a dimmed button works right away.
@@ -200,7 +202,7 @@ The toolbar and the mini pill dim to 25% after 3.5 seconds of inactivity (not wh
 
 ## Privacy
 
-- **No network requests from the page:** The in-page JavaScript ([`auto-scroll.js`](./auto-scroll.js), [`bookmarklet.js`](./bookmarklet.js), and [`auto-scroll.user.js`](./auto-scroll.user.js)) makes **zero** network requests of its own. There are no analytics, telemetry, ads, or cookies. If you turn on Auto-Next, it opens the site's own next-chapter link, like a tap on it would.
+- **No network requests from the page:** The in-page JavaScript ([`auto-scroll.js`](./auto-scroll.js), [`bookmarklet.js`](./bookmarklet.js), and [`auto-scroll.user.js`](./auto-scroll.user.js)) makes **zero** network requests of its own. There are no analytics, telemetry, ads, or cookies. If you turn on Auto-Next, it opens the site's own next-chapter link, like a tap on it would. The **`Setup Guide ↗`** link to this README on GitHub opens only when you tap it.
 - **Local settings only:** Preferences (speed, layout, position, collapsed state, Auto-Open, Auto-Next) are stored in the browser's `localStorage`, separately for each website, and never leave your device.
 - **Auto-Resume flag:** An automatic chapter change leaves a single-use note in the tab's `sessionStorage`. It is ignored after 15 seconds and never leaves the browser.
 - **Apple Shortcut update check:** At most once every 7 days, the Shortcut sends one anonymous `GET` request to RoutineHub's public API to check for a new version. It sends no personal data, browsing history, page URLs, or device identifiers.
@@ -213,6 +215,7 @@ Read the full, precise policy, including how to delete all stored data, in **[`P
 - **Nothing happens:** Turn off Reader View and make sure JavaScript is on (**Settings → Apps → Safari → Advanced → JavaScript**). For the Shortcut, check that **Allow Running Scripts** is on.
 - **Bookmarklet does nothing on one site:** The site probably blocks bookmarklets with a strict CSP. Use the [Apple Shortcut](#option-1-apple-shortcut-recommended) there.
 - **Userscript doesn't open the toolbar:** It only opens on sites with Auto-Open. Open the toolbar there once with the Shortcut or Bookmarklet, tap **`⋯`**, turn on **Auto-Open** (`Auto On`), then reload. Also check that the extension is allowed on **All Websites**.
+- **Auto-Open says `Requires Userscript`:** The toolbar can't find the Userscript on this page. Follow the [setup steps](#option-3-safari-userscript-auto-open-per-site), then reload the page. If it is already installed, check that the extension is on and allowed on **All Websites**, and update the script: older versions can't be detected. A choice you saved earlier is kept.
 - **Where did Pin and Layout go?** Both are in the **`⋯`** settings now, as **Auto-Open** and **Vertical Layout**. Your saved choices are kept.
 - **Auto-Next only shows `End`:** The page has no next link the toolbar can safely follow (see [Auto-Next & Auto-Resume](#auto-next--auto-resume)). On the last chapter, this is expected.
 - **The next chapter opens, but the toolbar is gone:** The site reloads the page for each chapter. Use the [Userscript](#option-3-safari-userscript-auto-open-per-site) with **Auto-Open** turned on.
@@ -223,16 +226,18 @@ Read the full, precise policy, including how to delete all stored data, in **[`P
 - [`auto-scroll.js`](./auto-scroll.js): Full, readable source code, also used inside the Apple Shortcut. This is the only hand-edited source file.
 - [`bookmarklet.js`](./bookmarklet.js): Minified single-line bookmarklet for Safari Favorites *(generated)*.
 - [`auto-scroll.user.js`](./auto-scroll.user.js): Userscript for **Userscripts** / **Stay** with per-site Auto-Open *(generated)*.
-- [`scripts/`](./scripts): Build ([`build.mjs`](./scripts/build.mjs)) and verification ([`verify.mjs`](./scripts/verify.mjs)) scripts.
+- [`scripts/`](./scripts): Build ([`build.mjs`](./scripts/build.mjs)) and test ([`verify.mjs`](./scripts/verify.mjs), [`e2e.mjs`](./scripts/e2e.mjs), [`mutation.mjs`](./scripts/mutation.mjs)) scripts.
 
 ## Development
 
-Requires Node.js 18+.
+Requires Node.js 18+ (20+ for `npm run e2e`).
 
 ```sh
 npm install
 npm run build    # regenerates bookmarklet.js and auto-scroll.user.js from auto-scroll.js
 npm run verify   # syntax, bookmarklet URL safety, userscript headers, runtime and release checks
+npm run e2e      # Auto-Open and its setup guide in real Chromium (once before: npx playwright install chromium)
+npm run mutation # breaks the Auto-Open code in many small ways and checks that the tests notice each one
 ```
 
 Edit `auto-scroll.js` only, then run `npm run build` and commit the regenerated files together with it. `npm run verify` fails if they are out of date.

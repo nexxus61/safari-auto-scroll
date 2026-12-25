@@ -23,11 +23,16 @@
 //  10. v2.1.1, run against all three files: collapsed mini pill (Play / Pause and Expand, dragging, edges, dimming),
 //      scroll freeze while the UI is pressed, Apple Pencil taps at 2.0x-10.0x (jitter, lagging positions,
 //      pointercancel, no double firing), no redundant progress writes
-//  11. v2.1.1 release readiness: versions in sync, auto-update URLs point at the published raw file,
+//  11. Auto-Open without the userscript, run against the Shortcut and bookmarklet files: the presence check (same and
+//      isolated JavaScript worlds), "Requires Userscript" row, setup guide card (unfolding, placement, reliable link
+//      taps, README anchor), saved autoOpen kept, Auto-Next unaffected
+//  12. v2.1.1 release readiness: versions in sync, auto-update URLs point at the published raw file,
 //      no network APIs or remote URLs in the in-page JavaScript, settings stored in localStorage only
 //      (sessionStorage: the Auto-Resume flag), README / PRIVACY / TERMS / CHANGELOG document v2.1.1, links resolve
 //
-// Usage: npm run verify   (Node built-ins + terser only)
+// Usage: npm run verify     (Node built-ins + terser only)
+//        npm run e2e        the same three files in real Chromium (scripts/e2e.mjs)
+//        npm run mutation   checks that these tests notice when the code is broken (scripts/mutation.mjs)
 
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -40,14 +45,20 @@ const INSTANCE_KEY = '__mwAutoScrollInstance__';
 const HOST_TAG = 'mw-autoscroll-host';
 const BOOKMARKLET_PREFIX = 'javascript:';
 const RESUME_KEY = 'mwAutoScroll.resume';
+const PRESENCE_EVENT = 'mwautoscroll:userscript';
 const RELEASE_VERSION = '2.1.1';
 const USERSCRIPT_RAW_URL = 'https://raw.githubusercontent.com/nexxus61/safari-auto-scroll/main/auto-scroll.user.js';
 const ROUTINEHUB_URL = 'https://routinehub.co/shortcut/27329/';
 
+// --sections=3,7,18 runs only these sections, for a quick look while working on one of them (and for mutation.mjs)
+const only = (process.argv.find((arg) => arg.startsWith('--sections=')) || '').slice('--sections='.length).split(',').filter(Boolean);
+
 let failures = 0;
 let passes = 0;
+let skipping = false;
 
 async function check(name, fn) {
+  if (skipping) return;
   try {
     await fn();
     passes++;
@@ -69,7 +80,8 @@ function assertEqual(actual, expected, what) {
 }
 
 function section(title) {
-  console.log(`\n${title}`);
+  skipping = only.length > 0 && !only.includes(title.split('.')[0]);
+  if (!skipping) console.log(`\n${title}`);
 }
 
 const read = (file) => readFileSync(join(ROOT, file), 'utf8');
@@ -88,10 +100,19 @@ class FakeEvent {
     this.defaultPrevented = false;
     this.target = null;
     this.currentTarget = null;
+    this._passive = false; // Set while a passive listener runs: it cannot prevent anything
   }
-  preventDefault() { this.defaultPrevented = true; }
+  preventDefault() { if (this.cancelable && !this._passive) this.defaultPrevented = true; }
   stopPropagation() { this._stopped = true; }
   composedPath() { return []; }
+}
+
+// The CustomEvent a script creates itself: not cancelable unless it says so, like in a browser
+class FakeCustomEvent extends FakeEvent {
+  constructor(type, init) {
+    super(type, init);
+    this.cancelable = !!(init && init.cancelable);
+  }
 }
 
 class FakeEventTarget {
@@ -115,7 +136,12 @@ class FakeEventTarget {
     this._env.log.dispatched.push(evt.type);
     if (!evt.target) evt.target = this;
     evt.currentTarget = this;
-    for (const l of this._listeners.slice()) if (l.type === evt.type) l.fn.call(this, evt);
+    for (const l of this._listeners.slice()) {
+      if (l.type !== evt.type) continue;
+      evt._passive = l.passive;
+      l.fn.call(this, evt);
+    }
+    evt._passive = false;
     return !evt.defaultPrevented;
   }
 }
@@ -171,6 +197,7 @@ class FakeElement extends FakeEventTarget {
     if (k === 'class') this.className = v; // like the DOM: the class attribute and classList are the same
   }
   getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+  removeAttribute(k) { this.attributes.delete(k); }
   appendChild(child) {
     this._env.log.mutations++;
     if (child.parentNode) child.parentNode._detach(child);
@@ -202,12 +229,11 @@ class FakeElement extends FakeEventTarget {
   }
   // `_rect` fixes one node's box; env.layout(node) can compute boxes from the start (see pillAt)
   getBoundingClientRect() { return this._rect || (this._env.layout && this._env.layout(this)) || { left: 0, top: 0, right: 120, bottom: 44, width: 120, height: 44, x: 0, y: 0 }; }
-  // Supports a single tag (`button`) or class (`.speed`) selector; anything else matches nothing
+  // Supports tag (`button`) and class (`.speed`) selectors, and lists of them; anything else matches nothing
   closest(sel) {
-    const m = /^(?:([a-z][a-z0-9-]*)|\.([\w-]+))$/.exec(sel);
-    if (!m) return null;
+    const any = sel.split(',').map((part) => /^(?:([a-z][a-z0-9-]*)|\.([\w-]+))$/.exec(part.trim())).filter(Boolean);
     for (let n = this; n instanceof FakeElement && !(n instanceof FakeShadowRoot); n = n.parentNode) {
-      if (m[1] ? n.localName === m[1] : n.classList.contains(m[2])) return n;
+      if (any.some((m) => (m[1] ? n.localName === m[1] : n.classList.contains(m[2])))) return n;
     }
     return null;
   }
@@ -301,7 +327,9 @@ const EPOCH = 1.7e12; // Date.now() of virtual time 0
 
 // storage: 'ok' | 'absent' | 'getItemThrows' | 'accessThrows' (localStorage and sessionStorage alike)
 // session / clock: the sessionStorage map and virtual time to continue with (the next page in the same tab)
-function createEnv({ stored, storage = 'ok', completion = false, failCreateElement = false, session = new Map(), clock = 1000, url = '/' } = {}) {
+// userscript: the userscript is installed and in standby on this page. Only its presence signal is simulated here;
+// section 18 runs the real one.
+function createEnv({ stored, storage = 'ok', completion = false, failCreateElement = false, session = new Map(), clock = 1000, url = '/', userscript = false } = {}) {
   const env = {
     failCreateElement,
     store: new Map(),
@@ -316,6 +344,8 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
   if (stored !== undefined) env.store.set(STORAGE_KEY, stored);
 
   const windowTarget = new FakeEventTarget(env);
+  if (userscript) windowTarget.addEventListener(PRESENCE_EVENT, (e) => e.preventDefault());
+  env.log.listenersAdded = 0;
   const localStorage = {
     getItem: (k) => {
       if (storage === 'getItemThrows') throw new Error('SecurityError (test)');
@@ -368,7 +398,7 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
     history: new FakeHistory(env),
     performance: { now: () => (clock += 1) },
     console: { warn: (...a) => env.log.warnings.push(a.map(String).join(' ')), log() {}, error() {} },
-    CustomEvent: FakeEvent,
+    CustomEvent: FakeCustomEvent,
     URL,
     Date: { now: () => EPOCH + clock },
     // A node's `_cs` overrides the defaults (e.g. overflowY: 'auto' for a scrollable container)
@@ -383,7 +413,8 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
       sandbox.pageYOffset = Math.min(max, Math.max(0, (sandbox.pageYOffset || 0) + (y || 0)));
     },
     addEventListener: (...a) => windowTarget.addEventListener(...a),
-    removeEventListener: (...a) => windowTarget.removeEventListener(...a)
+    removeEventListener: (...a) => windowTarget.removeEventListener(...a),
+    dispatchEvent: (evt) => windowTarget.dispatchEvent(evt)
   };
   Object.defineProperty(sandbox, 'document', {
     enumerable: true,
@@ -447,12 +478,27 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
   };
   env.context = vm.createContext(sandbox);
 
-  // Total listeners currently attached anywhere (window, document, toolbar nodes)
+  // Another JavaScript world on the same page (a userscript or Shortcut in isolation): its own globals, the same DOM,
+  // window events and storage
+  env.otherWorld = () => {
+    const world = {};
+    for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(sandbox))) {
+      if (!['window', 'self', INSTANCE_KEY].includes(k)) Object.defineProperty(world, k, d);
+    }
+    world.window = world;
+    world.self = world;
+    const context = vm.createContext(world);
+    return { sandbox: world, run: (code, filename) => vm.runInContext(code, context, { filename }) };
+  };
+
+  // Total listeners currently attached anywhere (window, document, toolbar nodes), except the userscript's presence
+  // signal: that one belongs to the page, not to a toolbar, and stays on purpose
   env.activeListeners = () => {
-    let n = windowTarget._listeners.length + env.document._listeners.length;
+    let n = windowTarget._listeners.length + env.document._listeners.length - env.presenceListeners();
     for (const node of allNodes(env)) n += node._listeners.length;
     return n;
   };
+  env.presenceListeners = () => windowTarget._listeners.filter((l) => l.type === PRESENCE_EVENT).length;
   env.host = () => env.document.querySelector(HOST_TAG);
   env.instance = () => sandbox[INSTANCE_KEY];
   env.saved = () => (env.store.has(STORAGE_KEY) ? JSON.parse(env.store.get(STORAGE_KEY)) : undefined);
@@ -544,7 +590,9 @@ function dispatch(env, node, type, init) {
     for (const l of t._listeners.slice()) {
       if (l.type !== type || !t._listeners.includes(l)) continue;
       if ((phase === 'capture' && !l.capture) || (phase === 'bubble' && l.capture)) continue;
+      evt._passive = l.passive;
       l.fn.call(t, evt);
+      evt._passive = false;
     }
   };
   for (let i = path.length - 1; i > 0 && !evt._stopped; i--) run(path[i], 'capture');
@@ -562,9 +610,12 @@ function openToolbar(artifact, settings, setup, envOptions) {
   return openStored(artifact, stored, setup, envOptions);
 }
 
-// Same, with the raw stored record (undefined = a site never seen before)
+const GUIDE_HEIGHT = 103; // The setup guide card, as Chromium lays it out (see scripts/e2e.mjs)
+
+// Same, with the raw stored record (undefined = a site never seen before). The userscript is installed, so Auto-Open
+// works in all three files; `envOptions.userscript: false` opens the toolbar without it (section 18).
 function openStored(artifact, stored, setup, envOptions) {
-  const env = createEnv(Object.assign({ stored }, envOptions));
+  const env = createEnv(Object.assign({ stored, userscript: artifact.mode === 'manual' }, envOptions));
   if (setup) setup(env);
   runIn(env, artifact.code, artifact.name);
   const host = env.host();
@@ -575,6 +626,10 @@ function openStored(artifact, stored, setup, envOptions) {
     return n;
   };
   const inst = env.instance();
+  // Nothing is animated here: the setup guide is folded flat, or as tall as its card
+  const [guide, guideCard] = [byClass('guide'), byClass('guide-card')];
+  guideCard._rect = { left: 0, top: 0, right: 252, bottom: GUIDE_HEIGHT, width: 252, height: GUIDE_HEIGHT, x: 0, y: 0 };
+  guide.getBoundingClientRect = () => guide._rect || Object.assign({}, guideCard._rect, guide.classList.contains('on') ? {} : { bottom: 0, height: 0 });
   return {
     env,
     inst,
@@ -587,6 +642,12 @@ function openStored(artifact, stored, setup, envOptions) {
     more: findButton(env, 'More settings'),
     pop: byClass('pop'),
     autoOpen: findButton(env, 'Auto-Open'),
+    openHint: () => byClass('opt-hint').textContent, // Auto-Open is the first row
+    guide,
+    guideCard,
+    guideOpen: () => guide.classList.contains('on'),
+    guideLink: byClass('guide-link'),
+    gotIt: byClass('got'),
     autoNext: findButton(env, 'Auto-Next'),
     vertical: findButton(env, 'Vertical Layout'),
     toast: byClass('toast'),
@@ -934,6 +995,14 @@ async function main() {
     assert(userscript.indexOf(`if (window.${INSTANCE_KEY}) return;`) !== -1, 'existing-instance guard not found');
     assert((userscript.match(/const LAUNCH_MODE = /g) || []).length === 1, 'LAUNCH_MODE must be declared exactly once');
   });
+  await check(`IS_USERSCRIPT is true in ${USERSCRIPT_FILE} only, and its presence signal comes before every early return`, () => {
+    const flags = (code) => code.match(/const IS_USERSCRIPT = \w+;/g);
+    assertEqual([flags(source), flags(userscript)], [['const IS_USERSCRIPT = false;'], ['const IS_USERSCRIPT = true;']], '[source, userscript]');
+    assert(source.includes(`const PRESENCE_EVENT = '${PRESENCE_EVENT}';`), 'PRESENCE_EVENT changed');
+    const signal = userscript.indexOf(`window.addEventListener("${PRESENCE_EVENT}", (e) => e.preventDefault());`);
+    assert(signal !== -1, 'presence signal not found');
+    assert(signal < userscript.search(/\breturn;/) && signal < userscript.indexOf('window.localStorage'), 'the signal must be registered first');
+  });
   await check('never calls completion() (comments ignored)', async () => {
     const stripped = (await minify(userscript, { compress: false, mangle: false, format: { comments: false } })).code;
     assert(!/\bcompletion\b/.test(stripped), 'the userscript code references completion');
@@ -1087,18 +1156,25 @@ async function main() {
     ['legacy v1.1 record', { stored: JSON.stringify({ v: 1, speed: 2, x: 1, y: 2, collapsed: false, layout: null }) }],
     ['autoOpen true without hasCustomized (legacy shape)', { stored: JSON.stringify({ v: 1, autoOpen: true }) }]
   ];
+  // The userscript in standby: one listener on window that only answers its own event. Nothing else at all.
+  const assertStandby = (env) => {
+    assertEqual([env.log.documentAccess, env.log.created, env.log.mutations, env.log.shadowRoots], [0, 0, 0, 0], '[document accesses, elements created, DOM mutations, shadow roots]');
+    assertEqual([env.log.listenersAdded, env.presenceListeners(), env.activeListeners()], [1, 1, 0], '[listeners added, presence signal, other listeners]');
+    assertEqual([env.timers.size, env.rafs.size, env.log.dispatched], [0, 0, []], '[timers, animation frames, dispatched events]');
+    const { documentElement: html, body } = env.document;
+    assertEqual([html, body].map((n) => [n.attributes.size, n.style._props.size, n.style.cssText, n.className]), [[0, 0, '', ''], [0, 0, '', '']], '<html> and <body> [attributes, inline styles, cssText, classes]');
+    assert(!(INSTANCE_KEY in env.sandbox), 'instance created');
+  };
   for (const [name, opts] of offCases) {
-    await check(`exits with zero DOM access / listeners when: ${name}`, () => {
+    await check(`exits with zero DOM access, mutations and styles, leaving only its presence signal on window, when: ${name}`, () => {
       const env = createEnv({ ...opts, completion: true });
+      const globals = Object.keys(env.sandbox).sort();
       runIn(env, userscript, USERSCRIPT_FILE);
-      assertEqual(env.log.documentAccess, 0, 'document accesses');
-      assertEqual(env.log.listenersAdded, 0, 'listeners added');
-      assertEqual(env.log.shadowRoots, 0, 'shadow roots');
-      assertEqual(env.timers.size, 0, 'timers');
-      assert(!(INSTANCE_KEY in env.sandbox), 'instance created');
+      assertStandby(env);
+      assertEqual(Object.keys(env.sandbox).sort(), globals, 'globals on window');
       assertEqual(env.log.completionCalls, 0, 'completion() calls');
       assertEqual(env.log.warnings, [], 'warnings');
-      assertEqual(env.store.get(STORAGE_KEY), opts.stored, 'storage changed');
+      assertEqual([env.store.get(STORAGE_KEY), env.log.storageWrites, env.log.sessionAccess], [opts.stored, 0, 0], '[stored record, writes, sessionStorage accesses]');
     });
   }
   await check('leaves an existing instance alone (no toggle, no DOM access)', () => {
@@ -1108,7 +1184,7 @@ async function main() {
     runIn(env, userscript, USERSCRIPT_FILE);
     assertEqual(destroyed, 0, 'destroy() calls');
     assertEqual(env.log.documentAccess, 0, 'document accesses');
-    assertEqual(env.log.listenersAdded, 0, 'listeners added');
+    assertEqual([env.log.listenersAdded, env.presenceListeners()], [1, 1], '[listeners added, presence signal]');
     assertEqual(env.log.completionCalls, 0, 'completion() calls');
   });
   await check('leaves a toolbar from another JS world alone (no destroy event, no removal)', () => {
@@ -1120,7 +1196,7 @@ async function main() {
     assert(orphan.isConnected, 'existing host was removed');
     assertEqual(env.log.dispatched, [], 'dispatched events');
     assertEqual(env.log.mutations, 0, 'DOM mutations');
-    assertEqual(env.log.listenersAdded, 0, 'listeners added');
+    assertEqual([env.log.listenersAdded, env.presenceListeners()], [1, 1], '[listeners added, presence signal]');
     assert(!(INSTANCE_KEY in env.sandbox), 'instance created');
   });
   await check('auto-opens when autoOpen=true, never calls completion(), keeps settings', () => {
@@ -1176,7 +1252,8 @@ async function main() {
   section('8. Runtime: identical toolbar in all three files');
   await check('same Shadow DOM structure and listener count', () => {
     const shots = artifacts.map((a) => {
-      const env = createEnv({ stored: enabled }); // same saved settings, so the userscript opens too
+      // Same saved settings, so the userscript opens too; it also counts as installed for the other two files
+      const env = createEnv({ stored: enabled, userscript: a.mode === 'manual' });
       runIn(env, a.code, a.name);
       return { name: a.name, dom: JSON.stringify(serializeToolbar(env)), listeners: env.activeListeners() };
     });
@@ -1556,7 +1633,7 @@ async function main() {
     }
     // The in-flow toolbar is unchanged: the bar's controls, then the collapsed mini pill. The progress
     // elements are the only additions, and they are all absolutely positioned overlays.
-    const env = createEnv({ stored: enabled });
+    const env = createEnv({ stored: enabled, userscript: true });
     runIn(env, source, SOURCE_FILE);
     const wrap = descendants(env.host().shadow).find((n) => n.classList.contains('wrap'));
     const classes = (n) => n.childNodes.map((c) => c.className);
@@ -2193,6 +2270,7 @@ async function main() {
   for (const a of manualArtifacts) {
     await check(`${a.name} -> ${USERSCRIPT_FILE}: pinning a fresh site unlocks the userscript on the next load (Silent Start); unpinning locks it again`, () => {
       const env = createEnv({ completion: true });
+      runIn(env, userscript, USERSCRIPT_FILE); // Installed, in standby on this site
       runIn(env, a.code, a.name);
       click(env, AUTO_OPEN);
       const record = env.store.get(STORAGE_KEY);
@@ -2213,7 +2291,7 @@ async function main() {
       assert(!guardAccepts(off), 'the guard still accepts the unpinned record');
       const third = createEnv({ stored: off });
       runIn(third, userscript, USERSCRIPT_FILE);
-      assertEqual([third.log.documentAccess, third.log.listenersAdded, !!third.host()], [0, 0, false], '[document accesses, listeners, toolbar] after unpinning');
+      assertStandby(third);
     });
   }
 
@@ -2268,7 +2346,7 @@ async function main() {
   });
   for (const a of manualArtifacts) {
     await check(`${a.name}: a manual launch on a pinned, not customized site opens the full toolbar as before (no Silent Start)`, () => {
-      const env = createEnv({ stored: pinnedFresh, completion: true });
+      const env = createEnv({ stored: pinnedFresh, completion: true, userscript: true });
       runIn(env, a.code, a.name);
       const wrap = descendants(env.host().shadow).find((n) => n.classList.contains('wrap'));
       assert(!wrap.classList.contains('collapsed') && !wrap.classList.contains('dim'), 'manual launch must open expanded and undimmed');
@@ -2552,7 +2630,7 @@ async function main() {
       const env = createEnv({ stored });
       runIn(env, userscript, USERSCRIPT_FILE);
       assert(!ownMethod(env.sandbox.history, 'pushState') && !ownMethod(env.sandbox.history, 'replaceState'), 'history wrapped');
-      assertEqual(env.windowTarget._listeners.length, 0, 'window listeners');
+      assertEqual(env.windowTarget._listeners.map((l) => l.type), [PRESENCE_EVENT], 'window listeners');
     }
   });
 
@@ -4299,7 +4377,7 @@ async function main() {
   };
   const popHeight = (tb, size) => {
     const part = (n) => {
-      if (!tb.shown(n, size)) return 0;
+      if (!tb.shown(n, size) || n === tb.guide) return 0; // The setup guide: folded
       if (n.classList.contains('opt')) return tb.len(n, size, 'height');
       const s = tb.style(n, size);
       const px4 = (v) => { const p = (v || '0').split(' ').map(parseFloat); return p[0] + (p[2] === undefined ? p[0] : p[2]); }; // top + bottom
@@ -4358,7 +4436,7 @@ async function main() {
 
     await check(`${a.name}: at 320 to 500 px the popover starts with Slow | Normal | Fast and a divider, above the three switches`, () => {
       const tb = styled(a);
-      const [group, title, ...rows] = tb.pop.childNodes;
+      const [group, title, ...rows] = tb.pop.childNodes.filter((n) => n !== tb.guide);
       assertEqual([group.className, group.getAttribute('role'), group.getAttribute('aria-label'), title.className, rows.map((n) => n.getAttribute('aria-label'))],
         ['pop-speed', 'group', 'Speed', 'pop-title', ['Auto-Open', 'Auto-Next', 'Vertical Layout']], 'popover children');
       assertEqual(tb.inPop.map((n) => [n.textContent, n.getAttribute('aria-label')]), [['Slow', 'Slow (0.5x)'], ['Normal', 'Normal (1.0x)'], ['Fast', 'Fast (2.0x)']], 'presets [text, label]');
@@ -4514,7 +4592,488 @@ async function main() {
     });
   }
 
-  section(`18. v${RELEASE_VERSION} release readiness`);
+  section('18. Runtime: Auto-Open without the userscript (Shortcut / bookmarklet only): presence check and setup guide');
+  const ALONE = { userscript: false };
+  const README_SLUG = (heading) => heading.trim().toLowerCase().replace(/[^\p{L}\p{N} _-]/gu, '').replace(/ /g, '-'); // GitHub's rule
+  const GUIDE_URL = `${pkg.homepage}#option-3-safari-userscript-auto-open-per-site`;
+  // What the Auto-Open row shows, and whether the More button has its dot
+  const row = (tb) => ({
+    hint: tb.openHint(), title: tb.autoOpen.getAttribute('title'), checked: tb.autoOpen.getAttribute('aria-checked'), on: tb.autoOpen.classList.contains('on'),
+    locked: tb.autoOpen.classList.contains('locked'), expanded: tb.autoOpen.getAttribute('aria-expanded'), dot: tb.more.classList.contains('on')
+  });
+  const LOCKED = { hint: 'Requires Userscript', title: 'Requires Userscript', checked: 'false', on: false, locked: true, expanded: 'false', dot: false };
+  const READY = { hint: 'Open on every visit', title: 'Open on every visit', checked: 'false', on: false, locked: false, expanded: null, dot: false };
+  const ON = { checked: 'true', on: true, dot: true };
+  const autoOpenOff = JSON.stringify({ v: 2, speed: 1, profile: 'normal', x: 100, y: 300, collapsed: false, layout: 'horizontal', autoOpen: false, autoNext: false, hasCustomized: true });
+  // A toolbar without the userscript, with its popover open
+  const openAlone = (a, settings, setup) => {
+    const tb = openToolbar(a, settings, setup, ALONE);
+    tap(tb, tb.more, POINTERS[0]);
+    tb.env.advance(900);
+    assert(tb.popOpen(), 'popover not open');
+    return tb;
+  };
+
+  await check('hasUserscriptSupport(): true with IS_USERSCRIPT, true when the userscript answers, false when both are missing', () => {
+    const fn = /\n( {4}function hasUserscriptSupport\(\) \{[\s\S]*?\n {4}\})\n/.exec(source);
+    assert(fn, 'helper not found');
+    assert(source.includes('let userscriptFound = IS_USERSCRIPT;'), 'the helper must start from the build flag');
+    assertEqual((source.match(/PRESENCE_EVENT/g) || []).length, 2, 'uses of PRESENCE_EVENT (its declaration and the helper)');
+    const ask = (flag, installed, breakIt) => {
+      const env = createEnv({ userscript: installed });
+      if (breakIt) breakIt(env);
+      runIn(env, `const PRESENCE_EVENT = '${PRESENCE_EVENT}'; let userscriptFound = ${flag};\n${fn[1]}\nresult = [hasUserscriptSupport(), hasUserscriptSupport()];`, 'helper');
+      assertEqual([env.log.documentAccess, env.log.created, env.log.mutations, env.log.storageWrites], [0, 0, 0, 0], 'the check itself: [document accesses, elements, mutations, writes]');
+      return [...env.sandbox.result, env.log.dispatched.length]; // [1st answer, 2nd answer, events sent]
+    };
+    assertEqual(ask(true, false), [true, true, 0], 'IS_USERSCRIPT, nobody answers (nor is asked)');
+    assertEqual(ask(true, true), [true, true, 0], 'IS_USERSCRIPT, and it would answer');
+    assertEqual(ask(false, true), [true, true, 1], 'other builds, userscript present (asked once, then remembered)');
+    assertEqual(ask(false, false), [false, false, 2], 'other builds, no userscript (asked again each time)');
+    // Somebody else listening without cancelling, or a listener that cannot cancel, is not an answer
+    assertEqual(ask(false, false, (env) => env.windowTarget.addEventListener(PRESENCE_EVENT, () => {})), [false, false, 2], 'a silent listener');
+    assertEqual(ask(false, false, (env) => env.windowTarget.addEventListener(PRESENCE_EVENT, (e) => e.preventDefault(), { passive: true })), [false, false, 2], 'a passive listener');
+    // A page that replaced dispatchEvent with something broken must not count as an answer either
+    assertEqual(ask(false, false, (env) => { env.sandbox.dispatchEvent = () => undefined; }), [false, false, 0], 'dispatchEvent returns undefined');
+    assertEqual(ask(false, false, (env) => { env.sandbox.dispatchEvent = () => { throw new Error('blocked (test)'); }; }), [false, false, 0], 'dispatchEvent throws');
+  });
+
+  await check(`${USERSCRIPT_FILE}: its own toolbar never needs to ask, and keeps the regular Auto-Open row`, () => {
+    const tb = openToolbar(userscriptArtifact);
+    tap(tb, tb.more, POINTERS[0]);
+    assertEqual([row(tb), tb.env.log.dispatched], [Object.assign({}, READY, ON), []], '[row, dispatched events]');
+    tap(tb, tb.autoOpen, POINTERS[0]);
+    assertEqual([row(tb), tb.guideOpen(), tb.env.saved().autoOpen], [READY, false, false], '[row, guide, saved autoOpen] after a tap');
+  });
+
+  for (const a of manualArtifacts) {
+    await check(`${a.name}: finds the real userscript in standby, in the same JavaScript world and in isolated ones, and works as usual`, () => {
+      for (const stored of [undefined, autoOpenOff]) {
+        for (const [where, first, second] of [
+          ['same world', 'main', 'main'],
+          ['userscript isolated', 'isolated', 'main'],
+          ['toolbar isolated (Shortcut)', 'main', 'isolated'],
+          ['both isolated, separately', 'isolated', 'isolated']
+        ]) {
+          const env = createEnv({ stored });
+          const run = (world, code, name) => {
+            const w = world === 'main' ? { sandbox: env.sandbox, run: (c, f) => runIn(env, c, f) } : env.otherWorld();
+            w.run(code, name);
+            return w.sandbox;
+          };
+          run(first, userscript, USERSCRIPT_FILE);
+          assertStandby(env);
+          const world = run(second, a.code, a.name);
+          assert(env.host() && world[INSTANCE_KEY], `${where}: toolbar not opened`);
+          if (second === 'isolated') assert(!env.instance(), `${where}: the worlds are not separate`);
+          const nodes = descendants(env.host().shadow);
+          const sw = findButton(env, 'Auto-Open');
+          const hint = () => nodes.find((n) => n.classList.contains('opt-hint')).textContent;
+          assertEqual([hint(), sw.classList.contains('locked')], ['Open on every visit', false], `${where}: [subtitle, locked]`);
+          click(env, 'Auto-Open');
+          assertEqual([env.saved().autoOpen, sw.getAttribute('aria-checked'), findButton(env, 'More settings').classList.contains('on')], [true, 'true', true], `${where}: [saved autoOpen, aria-checked, dot]`);
+          assertEqual(nodes.find((n) => n.classList.contains('guide')).classList.contains('on'), false, `${where}: guide opened`);
+          world[INSTANCE_KEY].destroy();
+          assertEqual([env.activeListeners(), env.presenceListeners(), env.timers.size], [0, 1, 0], `${where}: [toolbar listeners, presence signal, timers] after closing`);
+        }
+      }
+    });
+
+    await check(`${a.name}: finds a userscript that has already opened (and closed) its own toolbar here`, () => {
+      const env = createEnv({ stored: enabled });
+      runIn(env, userscript, USERSCRIPT_FILE);
+      env.instance().destroy();
+      runIn(env, a.code, a.name);
+      assertEqual([env.instance().launchMode, findButton(env, 'Auto-Open').getAttribute('aria-checked')], ['manual', 'true'], '[launchMode, aria-checked]');
+    });
+
+    await check(`${a.name}: a userscript that loads after the toolbar is noticed when the popover opens, or on the next tap`, () => {
+      // Opened before document-idle: locked at first
+      let tb = openToolbar(a, { autoOpen: true }, undefined, ALONE);
+      assertEqual(row(tb), LOCKED, 'before it loads');
+      runIn(tb.env, userscript, USERSCRIPT_FILE);
+      assert(tb.env.instance() === tb.inst, 'the userscript replaced the open toolbar');
+      tap(tb, tb.more, POINTERS[0]);
+      assertEqual(row(tb), Object.assign({}, READY, ON), 'after opening the popover');
+      // ...while the setup guide is on screen: the tap switches what the row shows (off) to on, whatever was saved
+      for (const autoOpen of [true, false]) {
+        tb = openAlone(a, { autoOpen });
+        tap(tb, tb.autoOpen, POINTERS[0]);
+        assert(tb.guideOpen(), 'guide not open');
+        runIn(tb.env, userscript, USERSCRIPT_FILE);
+        tb.env.advance(900);
+        tap(tb, tb.autoOpen, POINTERS[0]);
+        assertEqual([row(tb), tb.guideOpen(), tb.env.saved().autoOpen, tb.text()], [Object.assign({}, READY, ON), false, true, 'Auto On'], `saved ${autoOpen}: [row, guide, saved autoOpen, label]`);
+      }
+    });
+
+    await check(`${a.name}: without the userscript the row reads "Requires Userscript" with its switch off, whatever is saved, and saves nothing`, () => {
+      for (const stored of [undefined, autoOpenOff, enabled, pinnedFresh, JSON.stringify({ v: 1, speed: 2, x: 1, y: 2 }), '{oops']) {
+        const tb = openStored(a, stored, undefined, ALONE);
+        assertEqual(row(tb), LOCKED, `${stored}: row`);
+        tap(tb, tb.more, POINTERS[0]);
+        assertEqual([row(tb), tb.guideOpen(), tb.writes(), tb.env.store.get(STORAGE_KEY)], [LOCKED, false, 0, stored], `${stored}: popover open [row, guide, writes, stored record]`);
+        assertEqual(tb.close.getAttribute('title'), 'Close', 'Close button title');
+      }
+      assertEqual(openToolbar(a).close.getAttribute('title'), 'Close (hold to turn off auto-open)', 'Close button title with the userscript');
+    });
+
+    await check(`${a.name}: a tap on the locked row unfolds the setup guide, a second one folds it (finger, mouse, Apple Pencil); Auto-Open never turns on`, () => {
+      for (const kind of POINTERS) {
+        for (const autoOpen of [false, true]) {
+          const tb = openAlone(a, { autoOpen });
+          const before = tb.env.store.get(STORAGE_KEY);
+          for (const open of [true, false, true, false]) {
+            tap(tb, tb.autoOpen, kind);
+            const what = `${kind.name}, saved ${autoOpen}, ${open ? 'unfold' : 'fold'}`;
+            assertEqual([tb.guideOpen(), row(tb)], [open, Object.assign({}, LOCKED, { expanded: String(open) })], `${what}: [guide, row]`);
+            assertEqual([tb.popOpen(), tb.text(), tb.label.classList.contains('msg'), tb.playing()], [true, '1.0x', false, false], `${what}: [popover open, label, message, playing]`);
+            assertEqual([tb.writes(), tb.env.store.get(STORAGE_KEY), tb.inst.getSettings().autoOpen], [0, before, autoOpen], `${what}: [writes, stored record, autoOpen in memory]`);
+            tb.env.advance(900);
+          }
+          // "Got it" folds it, too
+          tap(tb, tb.autoOpen, kind);
+          tb.env.advance(900);
+          tap(tb, tb.gotIt, kind);
+          assertEqual([tb.guideOpen(), tb.popOpen(), row(tb), tb.writes()], [false, true, LOCKED, 0], `${kind.name}: "Got it" [guide, popover, row, writes]`);
+          tb.env.advance(900);
+          tap(tb, tb.autoOpen, kind);
+          assert(tb.guideOpen(), `${kind.name}: does not unfold again after "Got it"`);
+          assertEqual(tb.env.log.warnings, [], `${kind.name}: warnings`);
+        }
+      }
+    });
+
+    await check(`${a.name}: the guide is folded again whenever the popover was closed`, () => {
+      for (const [how, close] of [
+        ['More', (tb) => tap(tb, tb.more, POINTERS[0])],
+        ['a tap on the page', (tb) => touchPage(tb)],
+        ['a toolbar button', (tb) => tap(tb, tb.plus, POINTERS[0])],
+        ['dragging the toolbar', (tb) => { const p = press(tb, tb.grip, 'touch', 60, 20); p.move(90, 20); p.release(); }],
+        ['collapsing', (tb) => { click(tb.env, 'Collapse'); click(tb.env, 'Expand controls'); }]
+      ]) {
+        const tb = openAlone(a);
+        tap(tb, tb.autoOpen, POINTERS[0]);
+        assert(tb.guideOpen(), `${how}: guide not open`);
+        close(tb);
+        assertEqual([tb.popOpen(), tb.guideOpen(), row(tb).expanded], [false, false, 'false'], `${how}: [popover, guide, aria-expanded]`);
+        tb.env.advance(900);
+        tap(tb, tb.more, POINTERS[0]);
+        assertEqual([tb.popOpen(), tb.guideOpen()], [true, false], `${how}: [popover, guide] on the next visit`);
+      }
+    });
+
+    await check(`${a.name}: without the userscript a saved autoOpen survives every other change, and a long press on close`, () => {
+      for (const autoOpen of [true, false]) {
+        for (const hasCustomized of [true, false]) {
+          const tb = openAlone(a, { autoOpen, hasCustomized });
+          const kept = (what) => assertEqual([tb.env.saved().autoOpen, tb.inst.getSettings().autoOpen], [autoOpen, autoOpen], `${what}: autoOpen [saved, in memory]`);
+          tap(tb, tb.autoNext, POINTERS[0]);
+          kept('Auto-Next');
+          tap(tb, tb.vertical, POINTERS[0]);
+          kept('Vertical Layout');
+          tap(tb, tb.plus, POINTERS[0]);
+          kept('+');
+          click(tb.env, 'Collapse');
+          click(tb.env, 'Expand controls');
+          kept('collapse and expand');
+          assert(tb.writes() >= 5, `only ${tb.writes()} writes`);
+        }
+        for (const kind of POINTERS) {
+          const tb = openToolbar(a, { autoOpen }, (env) => windowPage(env), ALONE);
+          const before = tb.env.store.get(STORAGE_KEY);
+          tb.inst.toggle();
+          const p = press(tb, tb.close, kind.type);
+          tb.env.advance(660);
+          assertEqual([tb.playing(), tb.text(), tb.writes()], [false, '1.0x', 0], `${kind.name}: long press [playing, label, writes]`);
+          p.release();
+          if (kind.click) p.click();
+          assert(tb.env.host(), `${kind.name}: the release closed at once`);
+          tb.env.advance(700);
+          assertEqual([!!tb.env.host(), tb.writes(), tb.env.store.get(STORAGE_KEY), tb.env.timers.size, tb.env.activeListeners()], [false, 0, before, 0, 0], `${kind.name}: [toolbar, writes, stored record, timers, listeners] after closing`);
+        }
+      }
+    });
+
+    await check(`${a.name}: without the userscript the dot on More follows Auto-Next only`, () => {
+      for (const autoOpen of [true, false]) {
+        const tb = openAlone(a, { autoOpen });
+        const dot = () => tb.more.classList.contains('on');
+        assertEqual(dot(), false, `saved autoOpen ${autoOpen}`);
+        tap(tb, tb.autoNext, POINTERS[0]);
+        assertEqual(dot(), true, 'Auto-Next on');
+        tap(tb, tb.autoOpen, POINTERS[0]);
+        assertEqual(dot(), true, 'Auto-Next on, guide open');
+        tap(tb, tb.autoNext, POINTERS[0]);
+        assertEqual(dot(), false, 'Auto-Next off');
+        assertEqual(openToolbar(a, { autoOpen, autoNext: true }, undefined, ALONE).more.classList.contains('on'), true, 'Auto-Next saved as on');
+      }
+    });
+
+    await check(`${a.name}: Auto-Next stays unlocked without the userscript: switch, countdown, navigation and Auto-Resume (SPA)`, () => {
+      for (const kind of POINTERS) {
+        const tb = openAlone(a);
+        const next = tb.autoNext;
+        for (const on of [true, false]) {
+          tap(tb, next, kind);
+          assertEqual([tb.env.saved().autoNext, next.getAttribute('aria-checked'), next.classList.contains('on'), next.classList.contains('locked'), tb.text()], [on, String(on), on, false, on ? 'Next On' : 'Next Off'], `${kind.name}: [saved, aria-checked, on, locked, label]`);
+          tb.env.advance(900);
+        }
+        assertEqual([next.childNodes[1].childNodes[1].textContent, tb.guideOpen()], ['Next chapter at page end', false], '[subtitle, guide]');
+      }
+      let tb = atTheEnd(a, (env) => nextLink(env), {}, ALONE);
+      assertEqual(playToEnd(tb), 'Next in 5s', 'countdown');
+      tb.env.advance(5050);
+      assertEqual(tb.env.log.navigations.map((n) => n.url), ['https://example.test/read/chapter-2'], 'navigations');
+      tb = atTheEnd(a, (env) => addTo(env, 'button', {}, 'Next Chapter', { action: () => env.sandbox.history.pushState(null, '', '/read/chapter-2') }), {}, ALONE);
+      playToEnd(tb);
+      tb.env.advance(5050);
+      tb.env.sandbox.pageYOffset = 0;
+      scrollWindow(tb.env);
+      assert(runFor(tb, 1500) !== null, 'did not resume on the next chapter (SPA)');
+    });
+
+    await check(`${a.name}: "Setup Guide" is a real link to the Userscript section of README.md, in a new tab, without any window.open`, () => {
+      const tb = openAlone(a);
+      const { guideLink: link, gotIt, guide, guideCard } = tb;
+      assertEqual(['href', 'target', 'rel', 'draggable'].map((k) => link.getAttribute(k)), [GUIDE_URL, '_blank', 'noopener noreferrer', 'false'], 'link [href, target, rel, draggable]');
+      assertEqual([link.localName, link.textContent.replace('\ufe0e', ''), gotIt.localName, gotIt.textContent], ['a', 'Setup Guide \u2197', 'button', 'Got it'], '[link, its text, button, its text]');
+      assert(link.getAttribute('aria-label').startsWith('Setup Guide') && gotIt.getAttribute('aria-label').startsWith('Got it'), 'the labels must start with the visible text');
+      const text = guideCard.childNodes[0].textContent;
+      assertEqual(text, 'Auto-Open needs the free Userscript to launch automatically on page load.', 'copy');
+      assertEqual(tb.pop.childNodes.indexOf(guide), tb.pop.childNodes.indexOf(tb.autoOpen) + 1, 'the card must follow the Auto-Open row');
+      // The anchor, from what is really rendered: it must be the heading of the section that explains the installation
+      const [page, anchor] = link.getAttribute('href').split('#');
+      assertEqual(page, pkg.homepage, 'page');
+      const sections = read('README.md').split(/^(?=#{1,6} )/m);
+      const target = sections.filter((s) => README_SLUG(s.split('\n')[0].replace(/^#+ /, '')) === anchor);
+      assertEqual(target.map((s) => s.split('\n')[0]), ['### Option 3: Safari Userscript (Auto-Open per Site)'], `README.md headings for #${anchor}`);
+      const steps = target[0].match(/^\d+\. .+/gm) || [];
+      for (const [n, words] of [[0, ['Install', '**Userscripts**', '**Stay**', 'App Store']], [1, ['Extensions', 'All Websites']], [2, ['Safari', 'script URL']], [3, ['**Install**']]]) {
+        for (const w of words) assert((steps[n] || '').includes(w), `README.md, step ${n + 1} of the setup must mention ${w}: ${JSON.stringify(steps[n])}`);
+      }
+      assert(target[0].includes(USERSCRIPT_RAW_URL), 'the section must give the script URL');
+    });
+
+    await check(`${a.name}: "Setup Guide" opens exactly once per tap: finger, mouse, Apple Pencil, late clicks and clicks Safari never sends`, () => {
+      // Counts what a browser would open: clicks on the link that nobody prevented (its own, or the script's click())
+      const open = () => {
+        const tb = openAlone(a);
+        tap(tb, tb.autoOpen, POINTERS[0]);
+        tb.env.advance(900);
+        let sent = 0;
+        tb.nativeClick = (node = tb.guideLink) => {
+          const e = tb.fire(node, 'click', {});
+          if (node === tb.guideLink && !e.defaultPrevented) sent++;
+        };
+        tb.opened = () => sent + tb.env.log.navigations.length;
+        return tb;
+      };
+      for (const type of ['touch', 'mouse']) {
+        const tb = open();
+        const timers = tb.env.timers.size;
+        const p = press(tb, tb.guideLink, type);
+        assertEqual(tb.env.log.captures.filter((c) => c[2] === tb.guideLink), [], `${type}: pointer captured`);
+        tb.env.advance(80);
+        p.release();
+        tb.nativeClick();
+        assertEqual([tb.opened(), tb.env.timers.size <= timers], [1, true], `${type}: [opened, no fallback timer]`);
+        tb.env.advance(3000);
+        assertEqual([tb.opened(), tb.popOpen(), tb.guideOpen(), tb.pos(), tb.playing(), tb.writes()], [1, true, true, [100, 300], false, 0], `${type}: [opened, popover, guide, toolbar position, playing, writes] later`);
+      }
+      // Apple Pencil: Safari's click right away, late, or never
+      for (const late of [0, 200, 390]) {
+        const tb = open();
+        const p = press(tb, tb.guideLink, 'pen');
+        tb.env.advance(80);
+        p.release();
+        assertEqual(tb.opened(), 0, 'opened without a click');
+        tb.env.advance(late);
+        tb.nativeClick();
+        assertEqual(tb.opened(), 1, `pen, click after ${late} ms: swallowed`);
+        tb.env.advance(3000);
+        assertEqual([tb.opened(), tb.env.log.clicks.length], [1, 0], `pen, click after ${late} ms: [opened, made-up clicks] later`);
+      }
+      let tb = open();
+      let p = press(tb, tb.guideLink, 'pen');
+      tb.env.advance(80);
+      p.move(64, 25); // Trembling
+      p.release();
+      tb.env.advance(390);
+      assertEqual(tb.opened(), 0, 'pen, no click: made up too early');
+      tb.env.advance(20);
+      assertEqual([tb.opened(), tb.env.log.navigations.map((n) => n.url), tb.env.log.clicks.length], [1, [GUIDE_URL], 1], 'pen, no click: [opened, URL, made-up clicks]');
+      tb.env.advance(200);
+      tb.nativeClick(); // ...and the click comes after all
+      assertEqual(tb.opened(), 1, 'pen, click after the made-up one: opened twice');
+      tb.env.advance(900);
+      tb.nativeClick();
+      assertEqual(tb.opened(), 2, 'a new click later must work again');
+      // Two quick pencil taps, without any click or with one for the second tap only: one tab
+      for (const clicks of [false, true]) {
+        tb = open();
+        for (let i = 0; i < 2; i++) {
+          p = press(tb, tb.guideLink, 'pen');
+          tb.env.advance(80);
+          p.release();
+          if (clicks && i === 1) tb.nativeClick();
+          tb.env.advance(100);
+        }
+        tb.env.advance(3000);
+        assertEqual(tb.opened(), 1, `two quick pencil taps (${clicks ? 'click for the second' : 'no clicks'})`);
+      }
+      // Sliding off the link is not a tap
+      tb = open();
+      p = press(tb, tb.guideLink, 'pen');
+      p.move(60, 60);
+      p.release();
+      tb.env.advance(3000);
+      assertEqual([tb.opened(), tb.pos()], [0, [100, 300]], 'pen drag: [opened, toolbar position]');
+      // The row's own late click may land on the link, which has moved under the pencil: not a tap on the link
+      tb = openAlone(a);
+      press(tb, tb.autoOpen, 'pen').release();
+      assert(tb.guideOpen(), 'guide not open');
+      tb.env.advance(300);
+      assertEqual(tb.fire(tb.guideLink, 'click', {}).defaultPrevented, true, "the row's late click opened the link");
+      assertEqual(tb.fire(tb.guideLink, 'click', {}).defaultPrevented, false, 'only one click may be ignored');
+      // A quick tap on the link right after the row, whose click never came, must open it (with or without a click)
+      for (const clicks of [true, false]) {
+        tb = open();
+        press(tb, tb.autoOpen, 'pen').release();
+        tb.env.advance(250);
+        p = press(tb, tb.guideLink, 'pen');
+        tb.env.advance(60);
+        p.release();
+        if (clicks) tb.nativeClick();
+        tb.env.advance(3000);
+        assertEqual(tb.opened(), 1, `pen on the row, then on the link (${clicks ? 'click' : 'no click'})`);
+      }
+      // "Got it" right after the link does not cancel the link
+      tb = open();
+      press(tb, tb.guideLink, 'pen').release();
+      tb.env.advance(200);
+      press(tb, tb.gotIt, 'pen').release();
+      assert(!tb.guideOpen(), '"Got it" did not fold the guide');
+      tb.env.advance(3000);
+      assertEqual(tb.opened(), 1, 'pen on the link, then on "Got it"');
+      // Closing the toolbar drops a click that was still due
+      tb = open();
+      press(tb, tb.guideLink, 'pen').release();
+      tb.inst.destroy();
+      tb.env.advance(3000);
+      assertEqual([tb.opened(), tb.env.timers.size, tb.env.activeListeners()], [0, 0, 0], 'destroyed: [opened, timers, listeners]');
+    });
+
+    await check(`${a.name}: taps on the guide never reach the page (double-tap play / pause), nor scroll it, nor drag the toolbar`, () => {
+      const tb = openAlone(a, {}, (env) => windowPage(env));
+      tap(tb, tb.autoOpen, POINTERS[0]);
+      tb.inst.toggle();
+      for (const node of [tb.guideLink, tb.guideCard, tb.gotIt]) {
+        for (let i = 0; i < 2; i++) {
+          const t = [{ clientX: 60, clientY: 20 }];
+          const p = press(tb, node, 'touch');
+          const start = tb.fire(node, 'touchstart', { touches: t, changedTouches: t });
+          const move = tb.fire(node, 'touchmove', { touches: t, changedTouches: t });
+          p.move(150, 90);
+          const end = tb.fire(node, 'touchend', { touches: [], changedTouches: t });
+          p.release();
+          assertEqual([start, move, end].map((e) => e.defaultPrevented), [false, false, false], `.${node.className}: touch events prevented (that would swallow the click)`);
+          tb.env.advance(60);
+        }
+        assertEqual([tb.playing(), tb.pos(), tb.popOpen(), tb.wrap.classList.contains('dragging')], [true, [100, 300], true, false], `.${node.className}: [playing, toolbar position, popover, dragging]`);
+      }
+    });
+
+    await check(`${a.name}: the popover with the guide open fits on every screen, in both layouts, and glides there only while the guide moves`, () => {
+      for (const layout of ['horizontal', 'vertical']) {
+        const sized = styled(a, { layout });
+        const card = (size) => { // The card's height, from the stylesheet: border + padding + two lines of text + the buttons
+          const s = sized.len(sized.guideCard, size, 'padding');
+          return 2 + 2 * s + 2 * sized.len(sized.guideCard.childNodes[0], size, 'line-height') + sized.len(sized.guideCard.childNodes[1], size, 'margin-top') + sized.len(sized.guideLink, size, 'height');
+        };
+        for (const size of [...PHONES, ...WIDE, [844, 325]]) {
+          const [W, H] = size;
+          assertEqual(card(size), GUIDE_HEIGHT, 'card height');
+          const folded = [sized.len(sized.pop, size, 'width'), popHeight(sized, size)];
+          const compact = W <= 500;
+          const [w, h] = layout === 'horizontal' ? [compact ? Math.min(329, W - 16) : 565, compact ? 46 : 50] : [compact ? 52 : 73, compact ? 301 : 449];
+          if (h > H - 16) continue; // The toolbar itself does not fit: it uses the other layout (see updateOrientation)
+          const tb = openToolbar(a, { layout }, (env) => Object.assign(env.sandbox, { innerWidth: W, innerHeight: H }), ALONE);
+          tb.pop.getBoundingClientRect = () => at(0, 0, folded[0], folded[1] + tb.guide.getBoundingClientRect().height);
+          for (const fx of [0, 0.5, 1]) {
+            for (let fy = 0; fy <= 1; fy += 0.125) {
+              const box = at(8 + fx * (W - 16 - w), 8 + fy * (H - 16 - h), w, h);
+              const more = layout === 'horizontal' ? at(box.left + w - 116, box.top + 5, 34, 36) : at(box.left + 5, box.top + h - 119, 42, 36);
+              tb.wrap._rect = box;
+              tb.more._rect = more;
+              const what = `${W}x${H}, ${layout} at ${box.left},${box.top}`;
+              const inside = (height, state) => {
+                const [x, y] = px(tb.pop);
+                assert(x >= 8 && y >= 8 && x + folded[0] <= W - 8 && y + height <= H - 8, `${what}: ${state}: ${folded[0]}x${height} at ${x},${y} is off screen`);
+              };
+              const slides = () => tb.pop.classList.contains('sliding');
+              tap(tb, tb.more, POINTERS[0]);
+              const start = px(tb.pop);
+              assert(!slides(), `${what}: slides in when it opens`);
+              tap(tb, tb.autoOpen, POINTERS[0]);
+              inside(folded[1] + GUIDE_HEIGHT, 'guide open');
+              assert(slides(), `${what}: jumps when the guide opens`);
+              // Where there was room before and still is, it stays on the same side, as close to the toolbar
+              const [, y] = px(tb.pop);
+              if (layout === 'horizontal' && box.top - 16 >= folded[1] + GUIDE_HEIGHT) assertEqual(y + folded[1] + GUIDE_HEIGHT, start[1] + folded[1], `${what}: bottom edge`);
+              // Placed for the finished animation, whatever its progress: same spot halfway through
+              const settled = px(tb.pop);
+              tb.guide._rect = at(0, 0, 252, 40);
+              tb.fire(tb.env.windowTarget, 'resize', { bubbles: false });
+              assertEqual([px(tb.pop), slides()], [settled, false], `${what}: resize halfway through [position, sliding]`);
+              tb.guide._rect = null;
+              tap(tb, tb.gotIt, POINTERS[0]);
+              assertEqual([px(tb.pop), slides()], [start, true], `${what}: folded again [position, sliding]`);
+              tap(tb, tb.more, POINTERS[0]);
+              assert(!tb.popOpen(), `${what}: not closed`);
+              tb.env.advance(300);
+            }
+          }
+          tb.inst.destroy();
+        }
+      }
+      // A screen too low for it: as tall as the screen allows, and what is cut off counts when it folds again
+      const tb = openAlone(a, {}, (env) => Object.assign(env.sandbox, { innerWidth: 844, innerHeight: 260 }));
+      tb.pop.getBoundingClientRect = () => at(0, 0, 264, tb.guideOpen() ? 244 : 174);
+      tap(tb, tb.autoOpen, POINTERS[0]);
+      assertEqual([px(tb.pop)[1], tb.pop.style.maxHeight], [8, '244px'], 'low screen [top, max height]');
+      tb.pop.getBoundingClientRect = () => at(0, 0, 264, 244); // Still unfolded when it starts to fold: 277 px of content
+      Object.assign(tb.pop, { scrollHeight: 275, clientHeight: 242 });
+      tb.guide._rect = at(0, 0, 252, GUIDE_HEIGHT);
+      tb.wrap._rect = at(100, 202, 565, 50);
+      tb.more._rect = at(400, 207, 38, 38);
+      tap(tb, tb.gotIt, POINTERS[0]);
+      assertEqual(px(tb.pop), [287, 20], 'low screen, folding: 174 px tall, above the toolbar');
+      assertNoBadValues(tb.env);
+    });
+  }
+
+  await check('the guide card: folded it takes no space and cannot be tapped, it unfolds smoothly, and its controls are easy to hit', () => {
+    const rules = cssRules(source);
+    const has = (sel, decl) => assert((rules.get(sel) || '').includes(decl), `CSS rule "${sel}" must contain "${decl}"`);
+    has('.guide', 'grid-template-rows: 0fr');
+    has('.guide', 'visibility: hidden');
+    assert(!/padding|margin|border/.test(rules.get('.guide') + rules.get('.guide-clip')), 'a folded guide must have no height of its own');
+    has('.guide.on', 'grid-template-rows: 1fr');
+    has('.guide.on', 'visibility: inherit'); // Not "visible": it would show inside a hidden popover
+    has('.guide-clip', 'min-height: 0');
+    has('.guide-clip', 'overflow: hidden');
+    has('.pop.on .guide', 'transition: grid-template-rows .24s ease');
+    has('.pop.on.sliding', 'left .24s ease, top .24s ease'); // In step with the guide
+    assert(!rules.has('.pop.sliding'), 'a closing popover must keep its own fade');
+    has('.opt.locked .sw', 'opacity: .45');
+    has('.guide-row button, .guide-link', 'height: 40px');
+    has('.guide-link', 'touch-action: none');
+    has('.guide-link', '-webkit-user-drag: none');
+    has('.guide-link', 'text-decoration: none');
+  });
+
+  section(`19. v${RELEASE_VERSION} release readiness`);
   await check(`package.json, package-lock.json and @version are all ${RELEASE_VERSION}`, () => {
     const lock = JSON.parse(read('package-lock.json'));
     const metaVersion = (/^\/\/ @version\s+(\S+)$/m.exec(userscript) || [])[1];
@@ -4536,7 +5095,10 @@ async function main() {
       const network = /\b(fetch|XMLHttpRequest|WebSocket|EventSource|sendBeacon|importScripts|RTCPeerConnection|Worker|SharedWorker|Image)\b|\.src\b|\bimport\s*\(|\bwindow\.open\b|\.(href|action)\s*=/.exec(code);
       assert(!network, `network-capable code found: ${network && JSON.stringify(code.slice(Math.max(0, network.index - 30), network.index + 30))}`);
       const urls = [...new Set(code.match(/\b(?:https?|wss?):\/\/[^\s'"`)\\]+/g) || [])];
-      assertEqual(urls, ['http://www.w3.org/2000/svg'], 'URLs in code (only the SVG namespace is allowed)');
+      assertEqual(urls.sort(), ['http://www.w3.org/2000/svg', pkg.homepage], 'URLs in code (only the SVG namespace, and the Setup Guide link)');
+      // The page only appears in the href of that one link: nothing requests it, the browser opens it on a tap
+      assertEqual([code.split(pkg.homepage).length - 1, (code.match(/(?<!\.)\bhref:/g) || []).length], [1, 1], '[uses of the URL, href attributes set]');
+      assert(!code.includes('githubusercontent') && !/window\.open|\bopen\(/.test(code), 'must not link the raw userscript or call window.open()');
     });
     await check(`${a.name}: settings are stored in localStorage only; sessionStorage holds nothing but the Auto-Resume flag (no cookies or IndexedDB)`, async () => {
       const code = (await minify(a.code, { compress: false, mangle: false, format: { comments: false } })).code;
@@ -4625,16 +5187,30 @@ async function main() {
       assert(header.includes(`**Auto-Scroll for Safari**, version ${RELEASE_VERSION}.`), `${file}: ${JSON.stringify(header)}`);
     }
   });
-  await check(`CHANGELOG.md has a dated ${RELEASE_VERSION} entry on top with Changed and Fixed, and a link for it`, () => {
+  await check('README.md, PRIVACY.md and CHANGELOG.md describe the locked Auto-Open row, its setup guide and the presence signal', () => {
+    for (const [file, required] of [
+      ['README.md', ['`Requires Userscript`', '`Setup Guide ↗`', 'opens only when you tap it', 'one silent listener']],
+      ['PRIVACY.md', ['`Setup Guide ↗`', 'opens only when you tap it', pkg.homepage, 'one event listener', 'without a referrer']],
+      ['CHANGELOG.md', ['`Requires Userscript`', '`Setup Guide ↗`', '`Got it`', 'one silent event listener']]
+    ]) {
+      const text = read(file);
+      const missing = required.filter((part) => !text.includes(part));
+      assert(!missing.length, `${file} is missing: ${missing.join(', ')}`);
+      // The userscript does add a listener on every page now
+      const stale = /without adding any UI, listeners|no UI or event listeners/.exec(text);
+      assert(!stale, `${file} is out of date: ${stale && stale[0]}`);
+    }
+  });
+  await check(`CHANGELOG.md has a dated ${RELEASE_VERSION} entry on top (after [Unreleased]) with Changed and Fixed, and a link for it`, () => {
     const changelog = read('CHANGELOG.md');
-    const entries = changelog.split(/^## (?=\[)/m).slice(1);
+    const entries = changelog.split(/^## (?=\[)/m).slice(1).filter((entry, i) => i > 0 || !entry.startsWith('[Unreleased]\n'));
     const latest = entries[0] || '';
     assert(new RegExp(`^\\[${RELEASE_VERSION.replace(/\./g, '\\.')}\\] - \\d{4}-\\d{2}-\\d{2}\\n`).test(latest), `the first entry is ${JSON.stringify(latest.split('\n')[0])}`);
     for (const heading of ['### Changed', '### Fixed']) assert(latest.includes(`\n${heading}\n`), `${heading} is missing`);
     assert(changelog.includes(`\n[${RELEASE_VERSION}]: https://github.com/`), 'no link reference for the version');
   });
 
-  console.log(`\n${failures ? 'FAILED' : 'OK'}: ${passes} passed, ${failures} failed`);
+  console.log(`\n${failures ? 'FAILED' : 'OK'}: ${passes} passed, ${failures} failed${only.length ? ` (only sections ${only.join(', ')})` : ''}`);
   process.exit(failures ? 1 : 0);
 }
 

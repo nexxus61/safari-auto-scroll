@@ -18,6 +18,7 @@ export const BOOKMARKLET_FILE = 'bookmarklet.js';
 export const USERSCRIPT_FILE = 'auto-scroll.user.js';
 
 const LAUNCH_LINE = /^([ \t]*)const LAUNCH_MODE = 'manual';[ \t]*$/gm;
+const FLAG_LINE = /^([ \t]*)const IS_USERSCRIPT = false;[ \t]*$/gm;
 const COMPLETION_LINE = /^([ \t]*)if \(LAUNCH_MODE === 'manual' && typeof completion === 'function'\) completion\(\);[ \t]*$/gm;
 const CSS_BLOCK = /const CSS = `([^`]*)`;/g;
 
@@ -150,9 +151,11 @@ function buildUserscript(source, version) {
   const storageKey = readConstant(source, 'STORAGE_KEY');
   const instanceKey = readConstant(source, 'INSTANCE_KEY');
   const hostTag = readConstant(source, 'HOST_TAG');
+  const presenceEvent = readConstant(source, 'PRESENCE_EVENT');
   if (!/^[A-Za-z_$][\w$]*$/.test(instanceKey)) fail(`${SOURCE_FILE}: INSTANCE_KEY must be a plain identifier.`);
 
   let core = replaceOnce(source, LAUNCH_LINE, "$1const LAUNCH_MODE = 'auto';", "`const LAUNCH_MODE = 'manual';` line");
+  core = replaceOnce(core, FLAG_LINE, '$1const IS_USERSCRIPT = true;', '`const IS_USERSCRIPT = false;` line');
   core = replaceOnce(core, COMPLETION_LINE, '$1// (userscript build: the Apple Shortcuts completion call is omitted here)', 'completion() line');
   core = core.trim();
 
@@ -163,9 +166,18 @@ function buildUserscript(source, version) {
 (() => {
   'use strict';
 
+  // ---- Presence signal (every page, also in standby) ----
+  // A toolbar opened by the Shortcut or the bookmarklet asks with this event whether the userscript is installed
+  // (hasUserscriptSupport in the core); cancelling it means yes. Events reach every JavaScript world, so it does not
+  // matter whether the extension runs this script in the page's world or in an isolated one.
+  // One listener on window: no DOM access, no elements, no styles, no storage, nothing that runs by itself.
+  try {
+    window.addEventListener(${JSON.stringify(presenceEvent)}, (e) => e.preventDefault());
+  } catch (_) {}
+
   // ---- Scenario A (whitelist): run only on sites where auto-open is enabled ----
   // Reads localStorage only. When auto-open is off, or storage is missing, blocked or invalid,
-  // this returns before touching the DOM: no Shadow DOM, no event listeners, no mutations.
+  // this returns before touching the DOM: no Shadow DOM, no further event listeners, no mutations.
   // A record without a boolean \`hasCustomized\` is a v1.1 record, which never auto-opens.
   let autoOpen = false;
   try {
@@ -195,6 +207,7 @@ ${core}
 
 async function buildBookmarklet(source) {
   matchOnce(source, LAUNCH_LINE, "`const LAUNCH_MODE = 'manual';` line");
+  matchOnce(source, FLAG_LINE, '`const IS_USERSCRIPT = false;` line');
   matchOnce(source, COMPLETION_LINE, 'completion() line');
 
   const cssMatch = matchOnce(source, CSS_BLOCK, 'CSS template literal (`const CSS = `...`;`)');
