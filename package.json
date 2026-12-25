@@ -12,12 +12,15 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
-    "verify": "node scripts/verify.mjs"
+    "verify": "node scripts/verify.mjs",
+    "e2e": "node scripts/e2e.mjs",
+    "mutation": "node scripts/mutation.mjs"
   },
   "engines": {
     "node": ">=18"
   },
   "devDependencies": {
+    "playwright": "1.63.0",
     "terser": "5.51.4"
   }
 }

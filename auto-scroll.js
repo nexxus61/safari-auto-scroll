@@ -8,11 +8,14 @@
   //           collapsed mini pill (Silent Start) until the site is customized.
   // scripts/build.mjs rewrites this exact line for auto-scroll.user.js, so keep it on a single line.
   const LAUNCH_MODE = 'manual';
+  // true only inside auto-scroll.user.js. Rewritten by scripts/build.mjs like the line above.
+  const IS_USERSCRIPT = false;
 
   const VERSION = '2.1.1'; // Same as package.json (checked by `npm run verify`)
   const INSTANCE_KEY = '__mwAutoScrollInstance__';
   const HOST_TAG = 'mw-autoscroll-host';
   const DESTROY_EVENT = 'mwautoscroll:destroy';
+  const PRESENCE_EVENT = 'mwautoscroll:userscript'; // "Is the userscript here?" (see hasUserscriptSupport)
   let instance = null;
 
   try {
@@ -82,6 +85,7 @@
     const STUCK_CONFIRM_MS = 1200;
     const MIN_CONTAINER_RATIO = 0.6;
     const PEN_DEDUPE_MS = 700;
+    const PEN_LINK_WAIT_MS = 400;          // Apple Pencil tap on a link: wait this long for Safari's own click (see bindLink)
     const HOLD_DELAY_MS = 350;             // Press and hold + / - this long to start repeating
     const HOLD_INTERVAL_MS = 80;           // Repeat interval at first
     const HOLD_FAST_INTERVAL_MS = 45;      // Repeat interval after accelerating
@@ -112,6 +116,9 @@
     const RESUME_WATCH_MS = 300;           // Look for the new pathname this often after following the next link
     const RESUME_MIN_TRAVEL = 50;          // A resumed page must scroll this far before it can advance again
     const PASSIVE = { passive: true };
+    // README.md, "Option 3: Safari Userscript (Auto-Open per Site)": the setup steps, never the raw .user.js file.
+    // 35 is the number sign: a raw one breaks the bookmarklet URL. `npm run verify` checks that the heading exists.
+    const GUIDE_URL = 'https://github.com/nexxus61/safari-auto-scroll' + String.fromCharCode(35) + 'option-3-safari-userscript-auto-open-per-site';
 
     // ---- Auto-Next: what counts as a "next chapter" control ----
     // Matched against plainText(): lower case, no accents ("Sonraki Bölüm" -> "sonraki bolum"), no symbols around it.
@@ -346,6 +353,31 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 }
 .opt.on .sw { background: #0a84ff; }
 .opt.on .sw::after { transform: translateX(15px); }
+/* ---- Setup guide: a card that unfolds below Auto-Open while the userscript is missing. Folded, it takes no space and
+   cannot be tapped. When the popover closes, it folds only once that is hidden (same delay as .pop). ---- */
+.opt.locked .sw { opacity: .45; }
+.guide {
+  display: grid; grid-template-rows: 0fr; visibility: hidden;
+  transition: grid-template-rows 0s linear .25s, visibility 0s linear .25s;
+}
+.pop.on .guide { transition: grid-template-rows .24s ease, visibility .24s ease; }
+.guide.on { grid-template-rows: 1fr; visibility: inherit; }
+.pop.on.sliding { transition: opacity .18s ease, left .24s ease, top .24s ease; }
+.guide-clip { min-height: 0; overflow: hidden; }
+.guide-card { padding: 10px; border-radius: 13px; background: rgba(255, 255, 255, .07); border: 1px solid rgba(255, 255, 255, .12); }
+.guide-text { font-size: 12px; line-height: 16px; color: rgba(255, 255, 255, .82); }
+.guide-row { display: flex; gap: 6px; margin-top: 9px; }
+.guide-row button, .guide-link { flex: 1 1 auto; min-width: 0; height: 40px; padding: 0 10px; font-size: 13px; font-weight: 600; white-space: nowrap; }
+.guide-link {
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 12px; outline: none;
+  background: #0a84ff; color: #fff; text-decoration: none;
+  cursor: pointer;
+  touch-action: none;
+  -webkit-user-drag: none;
+  transition: background-color .18s ease, transform .12s ease;
+}
+.guide-link:active { transform: scale(.94); background: #3d9bff; }
 .toast { display: flex; align-items: center; gap: 5px; padding: 5px 5px 5px 15px; border-radius: 24px; background: rgba(24, 24, 28, .62); }
 .toast-text { margin-right: 7px; font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .toast button { height: 36px; border-radius: 18px; }
@@ -437,6 +469,8 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     let miniPlay = null, miniExpand = null; // The two halves of the collapsed mini pill
     let progEl = null, ringArc = null, bar = null;
     let pop = null, optOpen = null, optNext = null, optLayout = null, popOpen = false; // Settings popover
+    let openHint = null, guide = null, guideCard = null, guideOpen = false;            // ...and its setup guide card
+    let userscriptFound = IS_USERSCRIPT;                                               // See hasUserscriptSupport
     let toast = null, toastText = null, btnNow = null;                                 // Countdown toast
     const profileButtons = [];
 
@@ -567,6 +601,21 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     function profileKeyFor(v) {
       const p = PROFILES.find((pr) => Math.abs(pr.value - v) < 0.001);
       return p ? p.key : null;
+    }
+
+    // Can Auto-Open work on this page? Only the userscript opens the toolbar on page load, so: this is the userscript, or
+    // it runs next to this toolbar (Shortcut / bookmarklet). It then cancels our event, which changes nothing on the page.
+    // DOM events reach every JavaScript world and are dispatched synchronously, so this also works when Safari runs the
+    // two in isolated worlds that cannot see each other's variables. Asked again until it answers: it may load after us.
+    function hasUserscriptSupport() {
+      if (!userscriptFound) {
+        try {
+          const ping = new CustomEvent(PRESENCE_EVENT, { cancelable: true });
+          window.dispatchEvent(ping);
+          userscriptFound = ping.defaultPrevented;
+        } catch (_) {}
+      }
+      return userscriptFound;
     }
 
     // ================= PERSISTENCE =================
@@ -720,6 +769,30 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       fn();
     }
 
+    // A link is opened by the browser itself, from its own click: window.open() could be stopped by Safari's pop-up
+    // blocker. If that click never comes after an Apple Pencil tap (see onPointerDown), it is made up for once.
+    function bindLink(a) {
+      let wait = 0;
+      actions.set(a, () => { // Apple Pencil tap (firePenAction)
+        penFiredBtn = null; // The click that follows is the one that opens the link
+        cancel(wait);
+        wait = later(() => {
+          penFiredBtn = null;
+          a.click();
+          penFiredBtn = a; // Too late now: it must not open the link again
+          penFiredAt = now();
+        }, PEN_LINK_WAIT_MS);
+      });
+      on(a, 'click', (e) => {
+        if (penFiredBtn && now() - penFiredAt < PEN_DEDUPE_MS) { // The late click of another tap (see guard)
+          penFiredBtn = null;
+          e.preventDefault();
+          return;
+        }
+        wait = cancel(wait);
+      });
+    }
+
     function sep() {
       return el('div', 'sep', { 'aria-hidden': 'true' });
     }
@@ -781,7 +854,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       bindAction(btnCollapse, () => setCollapsed(true));
 
       // Tap: close on this page only (v1.1). Long press: turn auto-open off, then close (onCloseLongPress).
-      btnClose = el('button', 'close', { type: 'button', 'aria-label': 'Close', title: 'Close (hold to turn off auto-open)' });
+      btnClose = el('button', 'close', { type: 'button', 'aria-label': 'Close' });
       btnClose.appendChild(icon(SHAPE.close, 18));
       bindAction(btnClose, () => destroy());
 
@@ -813,12 +886,13 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       pop = el('div', 'pop', { role: 'group', 'aria-label': 'Settings for this site' });
       const title = el('div', 'pop-title', { 'aria-hidden': 'true' });
       title.textContent = 'Settings for this site';
-      optOpen = option('Auto-Open', 'Open on every visit', SHAPE.pin, () => setAutoOpen(!state.autoOpen));
+      optOpen = option('Auto-Open', 'Open on every visit', SHAPE.pin, tapAutoOpen);
+      openHint = optOpen.childNodes[1].childNodes[1];
       optNext = option('Auto-Next', 'Next chapter at page end', SHAPE.next, () => setAutoNext(!state.autoNext));
       optLayout = option('Vertical Layout', 'Stack the toolbar', SHAPE.layout, toggleLayout);
       const popSpeed = el('div', 'pop-speed', { role: 'group', 'aria-label': 'Speed' });
       popSpeed.appendChild(presets());
-      pop.append(popSpeed, title, optOpen, optNext, optLayout);
+      pop.append(popSpeed, title, optOpen, buildGuide(), optNext, optLayout);
 
       // Countdown toast (Auto-Next)
       toast = el('div', 'toast', { role: 'group', 'aria-label': 'Next chapter' });
@@ -863,6 +937,29 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       return b;
     }
 
+    // The setup guide below the Auto-Open row: what is missing, a link to the installation steps, and a button to fold it
+    function buildGuide() {
+      guide = el('div', 'guide', { role: 'group', 'aria-label': 'Auto-Open setup' });
+      const clip = el('div', 'guide-clip');
+      guideCard = el('div', 'guide-card');
+      const text = el('div', 'guide-text');
+      text.textContent = 'Auto-Open needs the free Userscript to launch automatically on page load.';
+      const link = el('a', 'guide-link', {
+        href: GUIDE_URL, target: '_blank', rel: 'noopener noreferrer', draggable: 'false', 'aria-label': 'Setup Guide, opens in a new tab'
+      });
+      link.textContent = 'Setup Guide \u2197\ufe0e'; // An arrow; \ufe0e keeps iOS from drawing it as an emoji
+      bindLink(link);
+      const btnGot = el('button', 'got', { type: 'button', 'aria-label': 'Got it, close the guide' });
+      btnGot.textContent = 'Got it';
+      bindAction(btnGot, () => setGuide(false));
+      const row = el('div', 'guide-row');
+      row.append(link, btnGot);
+      guideCard.append(text, row);
+      clip.appendChild(guideCard);
+      guide.appendChild(clip);
+      return guide;
+    }
+
     function setSwitch(btn, checked) {
       btn.classList.toggle('on', checked);
       btn.setAttribute('aria-checked', checked ? 'true' : 'false');
@@ -876,10 +973,20 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
 
     function updateSwitches() {
       if (!wrap || !optLayout) return;
-      setSwitch(optOpen, state.autoOpen);
+      // Without the userscript Auto-Open has no effect: it reads as off, whatever is saved (and stays saved)
+      const ready = hasUserscriptSupport();
+      const autoOpen = ready && state.autoOpen;
+      const hint = ready ? 'Open on every visit' : 'Requires Userscript';
+      setSwitch(optOpen, autoOpen);
+      optOpen.classList.toggle('locked', !ready);
+      optOpen.setAttribute('title', hint);
+      openHint.textContent = hint;
+      if (ready) optOpen.removeAttribute('aria-expanded');
+      else optOpen.setAttribute('aria-expanded', guideOpen ? 'true' : 'false');
+      btnClose.setAttribute('title', ready ? 'Close (hold to turn off auto-open)' : 'Close');
       setSwitch(optNext, state.autoNext);
       setSwitch(optLayout, isVerticalChosen());
-      btnMore.classList.toggle('on', state.autoOpen || state.autoNext);
+      btnMore.classList.toggle('on', autoOpen || state.autoNext);
     }
 
     function updateUI() {
@@ -934,6 +1041,8 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     function setPopover(open) {
       if (popOpen === open || !pop) return;
       popOpen = open;
+      setGuide(false); // Folded again on the next visit
+      if (open) updateSwitches(); // The userscript may have loaded in the meantime
       pop.classList.toggle('on', open);
       btnMore.classList.toggle('open', open);
       btnMore.setAttribute('aria-expanded', open ? 'true' : 'false');
@@ -941,7 +1050,27 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       wake();
     }
 
+    // Unfolds or folds the setup guide. An open popover glides to where it fits once that is done.
+    function setGuide(open) {
+      if (guideOpen === open) return;
+      guideOpen = open;
+      guide.classList.toggle('on', open);
+      updateSwitches();
+      if (popOpen) placePopover(true);
+    }
+
     // ================= AUTO-OPEN (switch + close long press) AND AUTO-NEXT (switch) =================
+    // A tap on the Auto-Open row. Without the userscript it only shows or hides the setup guide and saves nothing.
+    function tapAutoOpen() {
+      if (!hasUserscriptSupport()) {
+        setGuide(!guideOpen);
+        return;
+      }
+      const turnOn = !optOpen.classList.contains('on'); // The opposite of what the switch shows
+      setGuide(false);
+      setAutoOpen(turnOn);
+    }
+
     // Neither marks the site as customized: turning Auto-Open on for a new site keeps hasCustomized false, which
     // the userscript accepts (autoOpen === true && typeof hasCustomized === 'boolean') and opens in Silent Start.
     function setAutoOpen(on) {
@@ -973,7 +1102,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       // The release click / Apple Pencil release of this press must not close at once (see guard / onControlEnd)
       holdBlock = { btn: btnClose, id: c.id, pending: true, until: Infinity };
       pause();
-      setAutoOpen(false);
+      if (hasUserscriptSupport()) setAutoOpen(false); // Without it a saved choice stays as it is: just close
       wake();
       // A tap on the close button during this window closes at once (its click runs destroy())
       closeConfirm = later(destroy, CLOSE_CONFIRM_MS);
@@ -1092,10 +1221,16 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
     // Puts the popover next to the toolbar, centered on the More button: above or below a horizontal bar, beside a
     // vertical one, or on whichever side has room. A toolbar that fills the screen is partly covered instead,
     // around the More button, so it stays free to close the popover. Always clamped to the screen.
-    function placePopover() {
+    // slide: the setup guide is folding or unfolding, so move along with it.
+    function placePopover(slide) {
       const vp = viewportSize();
-      pop.style.maxHeight = Math.max(0, vp.h - 2 * EDGE) + 'px';
+      const maxH = Math.max(0, vp.h - 2 * EDGE);
+      pop.classList.toggle('sliding', slide === true);
+      pop.style.maxHeight = maxH + 'px';
       const s = measure(pop);
+      // Its height once the guide has finished folding or unfolding (scrollHeight: also what does not fit right now)
+      const folding = (guideOpen ? guideCard.getBoundingClientRect().height : 0) - guide.getBoundingClientRect().height;
+      s.h = Math.min(maxH, s.h + pop.scrollHeight - pop.clientHeight + folding);
       const more = btnMore.getBoundingClientRect();
       const x = (more.left + more.right - s.w) / 2;
       const y = (more.top + more.bottom - s.h) / 2;
@@ -1183,7 +1318,7 @@ button:active { transform: scale(.94); background: rgba(255, 255, 255, .22); }
       if (e.pointerType === 'mouse' && e.button !== 0) return;
       const pen = e.pointerType === 'pen';
       const t = e.target;
-      const btn = t && t.closest ? t.closest('button') : null;
+      const btn = t && t.closest ? t.closest('button, a') : null; // a: the setup guide's link
       const onToolbar = e.currentTarget === wrap;
       takeOver(btn);
       if (onToolbar && btn !== btnMore) setPopover(false); // The More button toggles it itself
