@@ -23,9 +23,10 @@
 //  10. v2.1.1, run against all three files: collapsed mini pill (Play / Pause and Expand, dragging, edges, dimming),
 //      scroll freeze while the UI is pressed, Apple Pencil taps at 2.0x-10.0x (jitter, lagging positions,
 //      pointercancel, no double firing), no redundant progress writes
-//  11. Auto-Open without the userscript, run against the Shortcut and bookmarklet files: the presence check (same and
-//      isolated JavaScript worlds), "Requires Userscript" row, setup guide card (unfolding, placement, reliable link
-//      taps, README anchor), saved autoOpen kept, Auto-Next unaffected
+//  11. Auto-Open without the userscript, run against the Shortcut and bookmarklet files: the presence check (ping and
+//      pong on document; same and isolated JavaScript worlds, also when preventDefault() does not reach the other world;
+//      no listener left behind), "Requires Userscript" row, setup guide card (unfolding, placement, reliable link taps,
+//      USERSCRIPT.md), saved autoOpen kept, Auto-Next unaffected
 //  12. v2.1.1 release readiness: versions in sync, auto-update URLs point at the published raw file,
 //      no network APIs or remote URLs in the in-page JavaScript, settings stored in localStorage only
 //      (sessionStorage: the Auto-Resume flag), README / PRIVACY / TERMS / CHANGELOG document v2.1.1, links resolve
@@ -45,9 +46,12 @@ const INSTANCE_KEY = '__mwAutoScrollInstance__';
 const HOST_TAG = 'mw-autoscroll-host';
 const BOOKMARKLET_PREFIX = 'javascript:';
 const RESUME_KEY = 'mwAutoScroll.resume';
-const PRESENCE_EVENT = 'mwautoscroll:userscript';
+const PING_EVENT = 'safari-auto-scroll:ping';
+const PONG_EVENT = 'safari-auto-scroll:pong';
 const RELEASE_VERSION = '2.1.1';
 const USERSCRIPT_RAW_URL = 'https://raw.githubusercontent.com/nexxus61/safari-auto-scroll/main/auto-scroll.user.js';
+const GUIDE_FILE = 'USERSCRIPT.md';
+const GUIDE_URL = 'https://github.com/nexxus61/safari-auto-scroll/blob/main/USERSCRIPT.md';
 const ROUTINEHUB_URL = 'https://routinehub.co/shortcut/27329/';
 
 // --sections=3,7,18 runs only these sections, for a quick look while working on one of them (and for mutation.mjs)
@@ -107,8 +111,8 @@ class FakeEvent {
   composedPath() { return []; }
 }
 
-// The CustomEvent a script creates itself: not cancelable unless it says so, like in a browser
-class FakeCustomEvent extends FakeEvent {
+// An Event or CustomEvent that a script creates itself: not cancelable unless it says so, like in a browser
+class FakeScriptEvent extends FakeEvent {
   constructor(type, init) {
     super(type, init);
     this.cancelable = !!(init && init.cancelable);
@@ -124,7 +128,8 @@ class FakeEventTarget {
     if (!fn) return;
     const capture = captureOf(opts);
     if (this._listeners.some((l) => l.type === type && l.fn === fn && l.capture === capture)) return;
-    this._listeners.push({ type, fn, capture, passive: !!(opts && typeof opts === 'object' && opts.passive) });
+    const flag = (name) => !!(opts && typeof opts === 'object' && opts[name]);
+    this._listeners.push({ type, fn, capture, passive: flag('passive'), once: flag('once') });
     this._env.log.listenersAdded++;
   }
   removeEventListener(type, fn, opts) {
@@ -137,7 +142,8 @@ class FakeEventTarget {
     if (!evt.target) evt.target = this;
     evt.currentTarget = this;
     for (const l of this._listeners.slice()) {
-      if (l.type !== evt.type) continue;
+      if (l.type !== evt.type || !this._listeners.includes(l)) continue;
+      if (l.once) this.removeEventListener(l.type, l.fn, l.capture);
       evt._passive = l.passive;
       l.fn.call(this, evt);
     }
@@ -344,7 +350,7 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
   if (stored !== undefined) env.store.set(STORAGE_KEY, stored);
 
   const windowTarget = new FakeEventTarget(env);
-  if (userscript) windowTarget.addEventListener(PRESENCE_EVENT, (e) => e.preventDefault());
+  if (userscript) env.document.addEventListener(PING_EVENT, (e) => { e.preventDefault(); env.document.dispatchEvent(new FakeScriptEvent(PONG_EVENT)); });
   env.log.listenersAdded = 0;
   const localStorage = {
     getItem: (k) => {
@@ -398,7 +404,8 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
     history: new FakeHistory(env),
     performance: { now: () => (clock += 1) },
     console: { warn: (...a) => env.log.warnings.push(a.map(String).join(' ')), log() {}, error() {} },
-    CustomEvent: FakeCustomEvent,
+    Event: FakeScriptEvent,
+    CustomEvent: FakeScriptEvent,
     URL,
     Date: { now: () => EPOCH + clock },
     // A node's `_cs` overrides the defaults (e.g. overflowY: 'auto' for a scrollable container)
@@ -479,14 +486,46 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
   env.context = vm.createContext(sandbox);
 
   // Another JavaScript world on the same page (a userscript or Shortcut in isolation): its own globals, the same DOM,
-  // window events and storage
-  env.otherWorld = () => {
+  // window events and storage.
+  // `strict`: the worst case to expect from Safari. The world wraps `window` and all event objects for itself, so what it
+  // hears and sends on `window` stays inside, and preventDefault() in one world leaves defaultPrevented false in the
+  // other. Only the DOM is shared: an event dispatched on `document` still reaches the listeners of every world.
+  const otherWindows = [];
+  env.otherWorld = ({ strict = false } = {}) => {
     const world = {};
     for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(sandbox))) {
-      if (!['window', 'self', INSTANCE_KEY].includes(k)) Object.defineProperty(world, k, d);
+      if (!['window', 'self', INSTANCE_KEY, strict && 'document'].includes(k)) Object.defineProperty(world, k, d);
     }
     world.window = world;
     world.self = world;
+    if (strict) {
+      const ownWindow = new FakeEventTarget(env);
+      otherWindows.push(ownWindow);
+      for (const k of ['addEventListener', 'removeEventListener', 'dispatchEvent']) world[k] = (...a) => ownWindow[k](...a);
+      // The same event, as another world sees it: what is done to this object does not change the original
+      const wrapper = (evt) => Object.create(evt, {
+        defaultPrevented: { value: false, writable: true },
+        preventDefault: { value() { if (this.cancelable && !this._passive) this.defaultPrevented = true; } }
+      });
+      const wrapped = new Map(); // The world's listener -> the one that is really attached
+      const listener = (fn) => {
+        if (!wrapped.has(fn)) wrapped.set(fn, (evt) => fn.call(ownDocument, wrapper(evt)));
+        return wrapped.get(fn);
+      };
+      const own = {
+        addEventListener: (type, fn, opts) => env.document.addEventListener(type, listener(fn), opts),
+        removeEventListener: (type, fn, opts) => env.document.removeEventListener(type, listener(fn), opts),
+        dispatchEvent: (evt) => { env.document.dispatchEvent(wrapper(evt)); return !evt.defaultPrevented; }
+      };
+      const ownDocument = new Proxy(env.document, {
+        get: (doc, k) => {
+          if (Object.hasOwn(own, k)) return own[k];
+          const v = Reflect.get(doc, k);
+          return typeof v === 'function' ? v.bind(doc) : v;
+        }
+      });
+      Object.defineProperty(world, 'document', { enumerable: true, get() { env.log.documentAccess++; return ownDocument; } });
+    }
     const context = vm.createContext(world);
     return { sandbox: world, run: (code, filename) => vm.runInContext(code, context, { filename }) };
   };
@@ -495,10 +534,13 @@ function createEnv({ stored, storage = 'ok', completion = false, failCreateEleme
   // signal: that one belongs to the page, not to a toolbar, and stays on purpose
   env.activeListeners = () => {
     let n = windowTarget._listeners.length + env.document._listeners.length - env.presenceListeners();
+    for (const w of otherWindows) n += w._listeners.length;
     for (const node of allNodes(env)) n += node._listeners.length;
     return n;
   };
-  env.presenceListeners = () => windowTarget._listeners.filter((l) => l.type === PRESENCE_EVENT).length;
+  env.presenceListeners = () => env.document._listeners.filter((l) => l.type === PING_EVENT).length;
+  // The toolbar's own listener for the answer: attached only while it asks
+  env.pongListeners = () => [env.document, windowTarget, ...otherWindows].reduce((n, t) => n + t._listeners.filter((l) => l.type === PONG_EVENT).length, 0);
   env.host = () => env.document.querySelector(HOST_TAG);
   env.instance = () => sandbox[INSTANCE_KEY];
   env.saved = () => (env.store.has(STORAGE_KEY) ? JSON.parse(env.store.get(STORAGE_KEY)) : undefined);
@@ -590,6 +632,7 @@ function dispatch(env, node, type, init) {
     for (const l of t._listeners.slice()) {
       if (l.type !== type || !t._listeners.includes(l)) continue;
       if ((phase === 'capture' && !l.capture) || (phase === 'bubble' && l.capture)) continue;
+      if (l.once) t.removeEventListener(l.type, l.fn, l.capture);
       evt._passive = l.passive;
       l.fn.call(t, evt);
       evt._passive = false;
@@ -998,8 +1041,8 @@ async function main() {
   await check(`IS_USERSCRIPT is true in ${USERSCRIPT_FILE} only, and its presence signal comes before every early return`, () => {
     const flags = (code) => code.match(/const IS_USERSCRIPT = \w+;/g);
     assertEqual([flags(source), flags(userscript)], [['const IS_USERSCRIPT = false;'], ['const IS_USERSCRIPT = true;']], '[source, userscript]');
-    assert(source.includes(`const PRESENCE_EVENT = '${PRESENCE_EVENT}';`), 'PRESENCE_EVENT changed');
-    const signal = userscript.indexOf(`window.addEventListener("${PRESENCE_EVENT}", (e) => e.preventDefault());`);
+    assert(source.includes(`const PING_EVENT = '${PING_EVENT}';`) && source.includes(`const PONG_EVENT = '${PONG_EVENT}';`), 'PING_EVENT or PONG_EVENT changed');
+    const signal = userscript.indexOf(`document.addEventListener("${PING_EVENT}", (e) => {\n      e.preventDefault();\n      document.dispatchEvent(new Event("${PONG_EVENT}"));\n    });`);
     assert(signal !== -1, 'presence signal not found');
     assert(signal < userscript.search(/\breturn;/) && signal < userscript.indexOf('window.localStorage'), 'the signal must be registered first');
   });
@@ -1156,17 +1199,18 @@ async function main() {
     ['legacy v1.1 record', { stored: JSON.stringify({ v: 1, speed: 2, x: 1, y: 2, collapsed: false, layout: null }) }],
     ['autoOpen true without hasCustomized (legacy shape)', { stored: JSON.stringify({ v: 1, autoOpen: true }) }]
   ];
-  // The userscript in standby: one listener on window that only answers its own event. Nothing else at all.
-  const assertStandby = (env) => {
-    assertEqual([env.log.documentAccess, env.log.created, env.log.mutations, env.log.shadowRoots], [0, 0, 0, 0], '[document accesses, elements created, DOM mutations, shadow roots]');
+  // The userscript in standby: one listener on document that only answers its own event. Nothing else at all.
+  // `document` is used for that listener, and to send a pong for each of the `pings` it got.
+  const assertStandby = (env, { pings = 0 } = {}) => {
+    assertEqual([env.log.documentAccess, env.log.created, env.log.mutations, env.log.shadowRoots], [1 + pings, 0, 0, 0], '[document accesses, elements created, DOM mutations, shadow roots]');
     assertEqual([env.log.listenersAdded, env.presenceListeners(), env.activeListeners()], [1, 1, 0], '[listeners added, presence signal, other listeners]');
-    assertEqual([env.timers.size, env.rafs.size, env.log.dispatched], [0, 0, []], '[timers, animation frames, dispatched events]');
+    assertEqual([env.timers.size, env.rafs.size, env.log.dispatched], [0, 0, Array(pings).fill([PING_EVENT, PONG_EVENT]).flat()], '[timers, animation frames, dispatched events]');
     const { documentElement: html, body } = env.document;
     assertEqual([html, body].map((n) => [n.attributes.size, n.style._props.size, n.style.cssText, n.className]), [[0, 0, '', ''], [0, 0, '', '']], '<html> and <body> [attributes, inline styles, cssText, classes]');
     assert(!(INSTANCE_KEY in env.sandbox), 'instance created');
   };
   for (const [name, opts] of offCases) {
-    await check(`exits with zero DOM access, mutations and styles, leaving only its presence signal on window, when: ${name}`, () => {
+    await check(`exits with zero DOM mutations, elements and styles, leaving only its presence signal on document, when: ${name}`, () => {
       const env = createEnv({ ...opts, completion: true });
       const globals = Object.keys(env.sandbox).sort();
       runIn(env, userscript, USERSCRIPT_FILE);
@@ -1177,13 +1221,38 @@ async function main() {
       assertEqual([env.store.get(STORAGE_KEY), env.log.storageWrites, env.log.sessionAccess], [opts.stored, 0, 0], '[stored record, writes, sessionStorage accesses]');
     });
   }
+  await check('in standby it answers every ping before dispatchEvent() returns, by cancelling it and with one pong, and changes nothing', () => {
+    for (const stored of [undefined, JSON.stringify({ autoOpen: false, hasCustomized: true })]) {
+      const env = createEnv({ stored });
+      let ping = null;
+      const got = [];
+      const hear = (e) => got.push([e.type, e.cancelable, e.detail === undefined, ping.defaultPrevented]);
+      env.document.addEventListener(PONG_EVENT, hear);
+      env.resetLog();
+      runIn(env, userscript, USERSCRIPT_FILE);
+      const pings = 5;
+      for (let i = 0; i < pings; i++) {
+        got.length = 0;
+        ping = new FakeScriptEvent(PING_EVENT, { cancelable: true });
+        env.document.dispatchEvent(ping);
+        assertEqual([ping.defaultPrevented, got], [true, [[PONG_EVENT, false, true, true]]], `ping ${i + 1}: [cancelled, pongs [type, cancelable, no data, ping already cancelled]]`);
+      }
+      env.document.removeEventListener(PONG_EVENT, hear);
+      assertStandby(env, { pings });
+      assertEqual([env.store.get(STORAGE_KEY), env.log.storageWrites, env.log.sessionAccess, env.log.warnings], [stored, 0, 0, []], '[stored record, writes, sessionStorage accesses, warnings]');
+      // Nothing else is answered: not on window, and no pong
+      env.windowTarget.dispatchEvent(new FakeScriptEvent(PING_EVENT, { cancelable: true }));
+      env.document.dispatchEvent(new FakeScriptEvent(PONG_EVENT));
+      assertEqual(env.log.dispatched.slice(2 * pings), [PING_EVENT, PONG_EVENT], 'events after a ping on window and a stray pong');
+    }
+  });
   await check('leaves an existing instance alone (no toggle, no DOM access)', () => {
     const env = createEnv({ stored: enabled, completion: true });
     let destroyed = 0;
     env.sandbox[INSTANCE_KEY] = { destroy: () => { destroyed++; }, toggle() {} };
     runIn(env, userscript, USERSCRIPT_FILE);
     assertEqual(destroyed, 0, 'destroy() calls');
-    assertEqual(env.log.documentAccess, 0, 'document accesses');
+    assertEqual(env.log.documentAccess, 1, 'document accesses (its presence signal)');
     assertEqual([env.log.listenersAdded, env.presenceListeners()], [1, 1], '[listeners added, presence signal]');
     assertEqual(env.log.completionCalls, 0, 'completion() calls');
   });
@@ -2630,7 +2699,7 @@ async function main() {
       const env = createEnv({ stored });
       runIn(env, userscript, USERSCRIPT_FILE);
       assert(!ownMethod(env.sandbox.history, 'pushState') && !ownMethod(env.sandbox.history, 'replaceState'), 'history wrapped');
-      assertEqual(env.windowTarget._listeners.map((l) => l.type), [PRESENCE_EVENT], 'window listeners');
+      assertEqual([env.windowTarget, env.document].map((t) => t._listeners.map((l) => l.type)), [[], [PING_EVENT]], '[window, document] listeners');
     }
   });
 
@@ -3587,7 +3656,7 @@ async function main() {
       const env = createEnv({ stored });
       armed(env);
       runIn(env, userscript, USERSCRIPT_FILE);
-      assertEqual([env.log.sessionAccess, env.log.documentAccess, env.session.size, !!env.host()], [0, 0, 1, false], '[sessionStorage accesses, document accesses, session keys, toolbar]');
+      assertEqual([env.log.sessionAccess, env.log.documentAccess, env.session.size, !!env.host()], [0, 1, 1, false], '[sessionStorage accesses, document accesses (its presence signal), session keys, toolbar]');
     }
   });
 
@@ -4594,8 +4663,6 @@ async function main() {
 
   section('18. Runtime: Auto-Open without the userscript (Shortcut / bookmarklet only): presence check and setup guide');
   const ALONE = { userscript: false };
-  const README_SLUG = (heading) => heading.trim().toLowerCase().replace(/[^\p{L}\p{N} _-]/gu, '').replace(/ /g, '-'); // GitHub's rule
-  const GUIDE_URL = `${pkg.homepage}#option-3-safari-userscript-auto-open-per-site`;
   // What the Auto-Open row shows, and whether the More button has its dot
   const row = (tb) => ({
     hint: tb.openHint(), title: tb.autoOpen.getAttribute('title'), checked: tb.autoOpen.getAttribute('aria-checked'), on: tb.autoOpen.classList.contains('on'),
@@ -4614,28 +4681,66 @@ async function main() {
     return tb;
   };
 
-  await check('hasUserscriptSupport(): true with IS_USERSCRIPT, true when the userscript answers, false when both are missing', () => {
+  // The helper on its own. `ask` calls it twice, with `between(env)` in between, on a page where `setup(env)` has added
+  // whatever answers (or does not). Returns both answers and the events that were sent. Each call must clean up.
+  const ask = (flag, setup, between) => {
     const fn = /\n( {4}function hasUserscriptSupport\(\) \{[\s\S]*?\n {4}\})\n/.exec(source);
     assert(fn, 'helper not found');
-    assert(source.includes('let userscriptFound = IS_USERSCRIPT;'), 'the helper must start from the build flag');
-    assertEqual((source.match(/PRESENCE_EVENT/g) || []).length, 2, 'uses of PRESENCE_EVENT (its declaration and the helper)');
-    const ask = (flag, installed, breakIt) => {
-      const env = createEnv({ userscript: installed });
-      if (breakIt) breakIt(env);
-      runIn(env, `const PRESENCE_EVENT = '${PRESENCE_EVENT}'; let userscriptFound = ${flag};\n${fn[1]}\nresult = [hasUserscriptSupport(), hasUserscriptSupport()];`, 'helper');
-      assertEqual([env.log.documentAccess, env.log.created, env.log.mutations, env.log.storageWrites], [0, 0, 0, 0], 'the check itself: [document accesses, elements, mutations, writes]');
-      return [...env.sandbox.result, env.log.dispatched.length]; // [1st answer, 2nd answer, events sent]
+    const env = createEnv();
+    if (setup) setup(env);
+    runIn(env, `const PING_EVENT = '${PING_EVENT}', PONG_EVENT = '${PONG_EVENT}'; let userscriptFound = ${flag};\n${fn[1]}\nhelper = hasUserscriptSupport;`, 'helper');
+    const listeners = () => [env.document, env.windowTarget].map((t) => t._listeners.map((l) => l.type));
+    const call = () => {
+      const before = listeners();
+      const answer = env.sandbox.helper();
+      assertEqual([listeners(), env.pongListeners()], [before, 0], 'left behind: [listeners on document and window, pong listeners]');
+      return answer;
     };
-    assertEqual(ask(true, false), [true, true, 0], 'IS_USERSCRIPT, nobody answers (nor is asked)');
-    assertEqual(ask(true, true), [true, true, 0], 'IS_USERSCRIPT, and it would answer');
-    assertEqual(ask(false, true), [true, true, 1], 'other builds, userscript present (asked once, then remembered)');
-    assertEqual(ask(false, false), [false, false, 2], 'other builds, no userscript (asked again each time)');
-    // Somebody else listening without cancelling, or a listener that cannot cancel, is not an answer
-    assertEqual(ask(false, false, (env) => env.windowTarget.addEventListener(PRESENCE_EVENT, () => {})), [false, false, 2], 'a silent listener');
-    assertEqual(ask(false, false, (env) => env.windowTarget.addEventListener(PRESENCE_EVENT, (e) => e.preventDefault(), { passive: true })), [false, false, 2], 'a passive listener');
-    // A page that replaced dispatchEvent with something broken must not count as an answer either
-    assertEqual(ask(false, false, (env) => { env.sandbox.dispatchEvent = () => undefined; }), [false, false, 0], 'dispatchEvent returns undefined');
-    assertEqual(ask(false, false, (env) => { env.sandbox.dispatchEvent = () => { throw new Error('blocked (test)'); }; }), [false, false, 0], 'dispatchEvent throws');
+    const first = call();
+    if (between) between(env);
+    const answers = [first, call()];
+    assertEqual([env.log.created, env.log.mutations, env.log.storageWrites], [0, 0, 0], 'the check itself: [elements, mutations, writes]');
+    return [...answers, env.log.dispatched.map((type) => type.replace('safari-auto-scroll:', '')).join(' ')];
+  };
+  const onPing = (fn, opts) => (env) => env.document.addEventListener(PING_EVENT, (e) => fn(e, env), opts);
+  const pong = (env) => env.document.dispatchEvent(new FakeScriptEvent(PONG_EVENT));
+  const both = onPing((e, env) => { e.preventDefault(); pong(env); });
+
+  await check('hasUserscriptSupport(): a pong or a cancelled ping is a yes, each on its own; nothing else is', () => {
+    assert(source.includes('let userscriptFound = IS_USERSCRIPT;'), 'the helper must start from the build flag');
+    assertEqual(['PING_EVENT', 'PONG_EVENT'].map((name) => (source.match(new RegExp(name, 'g')) || []).length), [2, 3], 'uses of [PING_EVENT, PONG_EVENT] (their declarations and the helper)');
+    assertEqual(ask(true), [true, true, ''], 'IS_USERSCRIPT, nobody answers (nor is asked)');
+    assertEqual(ask(true, both), [true, true, ''], 'IS_USERSCRIPT, and it would answer');
+    assertEqual(ask(false, both), [true, true, 'ping pong'], 'other builds, userscript present (asked once, then remembered)');
+    assertEqual(ask(false), [false, false, 'ping ping'], 'other builds, no userscript (asked again each time)');
+    assertEqual(ask(false, undefined, both), [false, true, 'ping ping pong'], 'a userscript that loads between the two questions');
+    // Either answer is enough
+    assertEqual(ask(false, onPing((e, env) => pong(env))), [true, true, 'ping pong'], 'pong only (preventDefault() got lost between the worlds)');
+    assertEqual(ask(false, onPing((e, env) => pong(env), { passive: true })), [true, true, 'ping pong'], 'pong from a passive listener');
+    assertEqual(ask(false, onPing((e) => e.preventDefault())), [true, true, 'ping'], 'cancelled ping only (the pong got lost)');
+    // Somebody else listening without answering, or an answer that cannot arrive, is not a yes
+    assertEqual(ask(false, onPing(() => {})), [false, false, 'ping ping'], 'a silent listener');
+    assertEqual(ask(false, onPing((e) => e.preventDefault(), { passive: true })), [false, false, 'ping ping'], 'a passive listener that cancels');
+    assertEqual(ask(false, onPing((e, env) => env.windowTarget.dispatchEvent(new FakeScriptEvent(PONG_EVENT)))), [false, false, 'ping pong ping pong'], 'a pong on window');
+    assertEqual(ask(false, (env) => env.windowTarget.addEventListener(PING_EVENT, (e) => e.preventDefault())), [false, false, 'ping ping'], 'a listener on window (a world may keep its window events to itself)');
+    // A pong counts only while the toolbar asks
+    assertEqual(ask(false, undefined, pong), [false, false, 'ping pong ping'], 'a stray pong between two questions');
+    assertEqual(ask(false, onPing((e, env) => env.sandbox.setTimeout(() => pong(env), 0)), (env) => env.advance(10)), [false, false, 'ping pong ping'], 'a pong that comes later');
+  });
+
+  await check('hasUserscriptSupport(): its pong listener exists only while it asks, once, and is removed even when something breaks', () => {
+    const seen = [];
+    const count = onPing((e, env) => seen.push([env.pongListeners(), env.document._listeners.find((l) => l.type === PONG_EVENT).once]));
+    assertEqual([ask(false, count), seen], [[false, false, 'ping ping'], [[1, true], [1, true]]], '[answers, pong listeners during each ping [number, once]]');
+    // `ask` checks after each call that nothing is left. A page that broke dispatchEvent is not an answer, nor an error:
+    const broken = (fn) => (env) => { const real = env.document.dispatchEvent; env.document.dispatchEvent = (evt) => fn(real.bind(env.document), evt, env); };
+    const blocked = () => { throw new Error('blocked (test)'); };
+    assertEqual(ask(false, broken(() => undefined)), [false, false, ''], 'dispatchEvent returns undefined');
+    assertEqual(ask(false, broken(blocked)), [false, false, ''], 'dispatchEvent throws');
+    assertEqual(ask(false, (env) => { env.sandbox.Event = blocked; }), [false, false, ''], 'no Event constructor');
+    assertEqual(ask(false, (env) => { env.document.addEventListener = blocked; }), [false, false, ''], 'addEventListener throws');
+    // ...but an answer that did arrive counts, whatever happens after it
+    assertEqual(ask(false, (env) => { both(env); broken((real, evt) => { real(evt); if (evt.type === PING_EVENT) blocked(); })(env); }), [true, true, 'ping pong'], 'dispatchEvent throws after the answer');
   });
 
   await check(`${USERSCRIPT_FILE}: its own toolbar never needs to ask, and keeps the regular Auto-Open row`, () => {
@@ -4647,25 +4752,38 @@ async function main() {
   });
 
   for (const a of manualArtifacts) {
-    await check(`${a.name}: finds the real userscript in standby, in the same JavaScript world and in isolated ones, and works as usual`, () => {
+    await check(`${a.name}: finds the real userscript in standby, in the same JavaScript world and in isolated ones (even if neither window events nor preventDefault() cross), and works as usual`, () => {
       for (const stored of [undefined, autoOpenOff]) {
         for (const [where, first, second] of [
           ['same world', 'main', 'main'],
           ['userscript isolated', 'isolated', 'main'],
           ['toolbar isolated (Shortcut)', 'main', 'isolated'],
-          ['both isolated, separately', 'isolated', 'isolated']
+          ['both isolated, separately', 'isolated', 'isolated'],
+          ['userscript strictly isolated', 'strict', 'main'],
+          ['toolbar strictly isolated (Shortcut)', 'main', 'strict'],
+          ['both strictly isolated, separately', 'strict', 'strict']
         ]) {
           const env = createEnv({ stored });
-          const run = (world, code, name) => {
-            const w = world === 'main' ? { sandbox: env.sandbox, run: (c, f) => runIn(env, c, f) } : env.otherWorld();
-            w.run(code, name);
-            return w.sandbox;
-          };
-          run(first, userscript, USERSCRIPT_FILE);
+          const open = (world) => (world === 'main' ? { sandbox: env.sandbox, run: (c, f) => runIn(env, c, f) } : env.otherWorld({ strict: world === 'strict' }));
+          open(first).run(userscript, USERSCRIPT_FILE);
           assertStandby(env);
-          const world = run(second, a.code, a.name);
+          const toolbarWorld = open(second);
+          const world = toolbarWorld.sandbox;
+          // What the toolbar's world gets back: always a pong; the cancelled ping only if the worlds are not strict
+          const crosses = first !== 'strict' && second !== 'strict';
+          toolbarWorld.run(`(() => {
+            let pongs = 0;
+            const hear = () => { pongs++; };
+            const ping = new Event('${PING_EVENT}', { cancelable: true });
+            document.addEventListener('${PONG_EVENT}', hear);
+            document.dispatchEvent(ping);
+            document.removeEventListener('${PONG_EVENT}', hear);
+            answer = [ping.defaultPrevented, pongs];
+          })()`, 'probe');
+          assertEqual([world.answer, env.pongListeners()], [[crosses, 1], 0], `${where}: [[ping cancelled, pongs], pong listeners left]`);
+          toolbarWorld.run(a.code, a.name);
           assert(env.host() && world[INSTANCE_KEY], `${where}: toolbar not opened`);
-          if (second === 'isolated') assert(!env.instance(), `${where}: the worlds are not separate`);
+          if (second !== 'main') assert(!env.instance(), `${where}: the worlds are not separate`);
           const nodes = descendants(env.host().shadow);
           const sw = findButton(env, 'Auto-Open');
           const hint = () => nodes.find((n) => n.classList.contains('opt-hint')).textContent;
@@ -4676,6 +4794,29 @@ async function main() {
           world[INSTANCE_KEY].destroy();
           assertEqual([env.activeListeners(), env.presenceListeners(), env.timers.size], [0, 1, 0], `${where}: [toolbar listeners, presence signal, timers] after closing`);
         }
+      }
+    });
+
+    await check(`${a.name}: asking for the userscript never leaves a listener behind, however often, with and without an answer`, () => {
+      for (const userscriptHere of [true, false]) {
+        const tb = openToolbar(a, { autoOpen: false }, undefined, { userscript: userscriptHere });
+        const { env } = tb;
+        const pings = () => env.log.dispatched.filter((type) => type === PING_EVENT).length;
+        assertEqual(env.pongListeners(), 0, 'pong listeners after opening');
+        assert(pings() >= 1, 'never asked');
+        const [listeners, asked] = [env.activeListeners(), pings()];
+        for (let i = 0; i < 20; i++) {
+          tap(tb, tb.more, POINTERS[0]); // Opens the popover
+          tb.env.advance(900);
+          tap(tb, tb.plus, POINTERS[0]); // Closes it
+          tb.env.advance(900);
+          assertEqual([env.pongListeners(), env.activeListeners(), env.presenceListeners()], [0, listeners, userscriptHere ? 1 : 0], `visit ${i + 1}: [pong listeners, toolbar listeners, presence signal]`);
+        }
+        // Asked again on every visit until there is an answer, then never again
+        if (userscriptHere) assertEqual([asked, pings()], [1, 1], 'pings [after opening, in the end]');
+        else assert(pings() >= asked + 20, `asked only ${pings() - asked} times on 20 visits`);
+        tb.inst.destroy();
+        assertEqual([env.pongListeners(), env.activeListeners()], [0, 0], '[pong listeners, toolbar listeners] after closing');
       }
     });
 
@@ -4833,7 +4974,7 @@ async function main() {
       assert(runFor(tb, 1500) !== null, 'did not resume on the next chapter (SPA)');
     });
 
-    await check(`${a.name}: "Setup Guide" is a real link to the Userscript section of README.md, in a new tab, without any window.open`, () => {
+    await check(`${a.name}: "Setup Guide" is a real link to ${GUIDE_FILE}, which exists and explains the setup, in a new tab, without any window.open`, () => {
       const tb = openAlone(a);
       const { guideLink: link, gotIt, guide, guideCard } = tb;
       assertEqual(['href', 'target', 'rel', 'draggable'].map((k) => link.getAttribute(k)), [GUIDE_URL, '_blank', 'noopener noreferrer', 'false'], 'link [href, target, rel, draggable]');
@@ -4842,17 +4983,14 @@ async function main() {
       const text = guideCard.childNodes[0].textContent;
       assertEqual(text, 'Auto-Open needs the free Userscript to launch automatically on page load.', 'copy');
       assertEqual(tb.pop.childNodes.indexOf(guide), tb.pop.childNodes.indexOf(tb.autoOpen) + 1, 'the card must follow the Auto-Open row');
-      // The anchor, from what is really rendered: it must be the heading of the section that explains the installation
-      const [page, anchor] = link.getAttribute('href').split('#');
-      assertEqual(page, pkg.homepage, 'page');
-      const sections = read('README.md').split(/^(?=#{1,6} )/m);
-      const target = sections.filter((s) => README_SLUG(s.split('\n')[0].replace(/^#+ /, '')) === anchor);
-      assertEqual(target.map((s) => s.split('\n')[0]), ['### Option 3: Safari Userscript (Auto-Open per Site)'], `README.md headings for #${anchor}`);
-      const steps = target[0].match(/^\d+\. .+/gm) || [];
-      for (const [n, words] of [[0, ['Install', '**Userscripts**', '**Stay**', 'App Store']], [1, ['Extensions', 'All Websites']], [2, ['Safari', 'script URL']], [3, ['**Install**']]]) {
-        for (const w of words) assert((steps[n] || '').includes(w), `README.md, step ${n + 1} of the setup must mention ${w}: ${JSON.stringify(steps[n])}`);
-      }
-      assert(target[0].includes(USERSCRIPT_RAW_URL), 'the section must give the script URL');
+      // The page, from what is really rendered: a file on the main branch of this repository, without any #anchor, that
+      // starts with the guide
+      const href = link.getAttribute('href');
+      assert(!/[#?]/.test(href), `the link must lead to the top of the page: ${href}`);
+      assert(href.startsWith(`${pkg.homepage}/blob/main/`), `not a page of this repository: ${href}`);
+      const file = href.slice(`${pkg.homepage}/blob/main/`.length);
+      assertEqual([file, existsSync(join(ROOT, file))], [GUIDE_FILE, true], '[file behind the link, exists]');
+      assert(/^# .*Userscript.*Setup/.test(read(file)), `${file} must start with its title`);
     });
 
     await check(`${a.name}: "Setup Guide" opens exactly once per tap: finger, mouse, Apple Pencil, late clicks and clicks Safari never sends`, () => {
@@ -5053,6 +5191,52 @@ async function main() {
     });
   }
 
+  // The sections of a Markdown file whose heading matches `heading`
+  const sectionsOf = (file, heading) => read(file).split(/^(?=#{1,6} )/m).filter((s) => heading.test(s.split('\n')[0]));
+  const SETUP = [
+    ['Install', '**Userscripts**', '**Stay**', 'App Store'],
+    ['**Settings \u2192 Apps \u2192 Safari \u2192 Extensions**', '**Settings \u2192 Safari \u2192 Extensions**', 'turn', '**All Websites**'],
+    ['Safari', 'script'],
+    ['extensions icon', '**Userscripts**', '**Stay**', '**Install**'],
+    ['Reload', 'loaded after it was installed']
+  ];
+  await check(`${GUIDE_FILE} and "Option 3" of README.md explain the same setup, step by step, with the same script URL`, () => {
+    for (const [file, heading] of [[GUIDE_FILE, /^## .*Install the Userscript/], ['README.md', /^### Option 3: Safari Userscript/]]) {
+      const found = sectionsOf(file, heading);
+      assertEqual(found.length, 1, `${file}: sections for ${heading}`);
+      const steps = found[0].match(/^\d+\. .+/gm) || [];
+      SETUP.forEach((words, n) => {
+        assert((steps[n] || '').startsWith(`${n + 1}. `), `${file}: step ${n + 1} of the setup is missing`);
+        for (const w of words) assert(steps[n].includes(w), `${file}: step ${n + 1} of the setup must mention ${w}: ${JSON.stringify(steps[n])}`);
+      });
+      assert(found[0].includes(USERSCRIPT_RAW_URL), `${file}: the section must give the script URL`);
+    }
+    assert(sectionsOf('README.md', /^### Option 3: /)[0].includes(`](./${GUIDE_FILE})`), `README.md: "Option 3" must link to ${GUIDE_FILE}`);
+  });
+  await check(`${GUIDE_FILE} covers Auto-Open and Auto-Next, computers and "Requires Userscript", and all its links are known and work`, () => {
+    const guideText = read(GUIDE_FILE);
+    for (const [heading, words] of [
+      [/^## .*Turn on Auto-Open/, ['`\u22ef`', '**Auto-Open**', '`Auto On`', '**Auto-Next**', 'Shortcut', 'Bookmarklet']],
+      [/^## .*`Requires Userscript`/, ['Reload the page', '**All Websites**', 'Install the script again']],
+      [/^## On a computer/, ['**Tampermonkey**', '**Violentmonkey**', USERSCRIPT_RAW_URL]]
+    ]) {
+      const found = sectionsOf(GUIDE_FILE, heading);
+      assertEqual(found.length, 1, `sections for ${heading}`);
+      for (const w of words) assert(found[0].includes(w), `"${found[0].split('\n')[0]}" must mention ${w}`);
+    }
+    // The only address outside of the repository is the script itself
+    const urls = [...new Set(guideText.match(/\bhttps?:\/\/[^\s)`]+/g) || [])];
+    assertEqual(urls, [USERSCRIPT_RAW_URL], 'URLs');
+    const slug = (h) => h.trim().toLowerCase().replace(/[^\p{L}\p{N} _-]/gu, '').replace(/ /g, '-'); // GitHub's rule
+    const links = [...guideText.matchAll(/\]\(([^)\s]+)\)/g)].map((m) => m[1]).filter((l) => l !== USERSCRIPT_RAW_URL);
+    assert(links.length > 0, 'no links to the rest of the documentation');
+    for (const l of links) {
+      const m = /^\.\/([^#]+)(?:#(.+))?$/.exec(l);
+      assert(m && existsSync(join(ROOT, m[1])), `broken link: ${l}`);
+      if (m[2]) assert([...read(m[1]).matchAll(/^#{1,6} (.+)$/gm)].some((h) => slug(h[1]) === m[2]), `no such heading: ${l}`);
+    }
+  });
+
   await check('the guide card: folded it takes no space and cannot be tapped, it unfolds smoothly, and its controls are easy to hit', () => {
     const rules = cssRules(source);
     const has = (sel, decl) => assert((rules.get(sel) || '').includes(decl), `CSS rule "${sel}" must contain "${decl}"`);
@@ -5095,7 +5279,7 @@ async function main() {
       const network = /\b(fetch|XMLHttpRequest|WebSocket|EventSource|sendBeacon|importScripts|RTCPeerConnection|Worker|SharedWorker|Image)\b|\.src\b|\bimport\s*\(|\bwindow\.open\b|\.(href|action)\s*=/.exec(code);
       assert(!network, `network-capable code found: ${network && JSON.stringify(code.slice(Math.max(0, network.index - 30), network.index + 30))}`);
       const urls = [...new Set(code.match(/\b(?:https?|wss?):\/\/[^\s'"`)\\]+/g) || [])];
-      assertEqual(urls.sort(), ['http://www.w3.org/2000/svg', pkg.homepage], 'URLs in code (only the SVG namespace, and the Setup Guide link)');
+      assertEqual(urls.sort(), ['http://www.w3.org/2000/svg', GUIDE_URL], 'URLs in code (only the SVG namespace, and the Setup Guide link)');
       // The page only appears in the href of that one link: nothing requests it, the browser opens it on a tap
       assertEqual([code.split(pkg.homepage).length - 1, (code.match(/(?<!\.)\bhref:/g) || []).length], [1, 1], '[uses of the URL, href attributes set]');
       assert(!code.includes('githubusercontent') && !/window\.open|\bopen\(/.test(code), 'must not link the raw userscript or call window.open()');
@@ -5147,7 +5331,7 @@ async function main() {
   await check('README.md relative links resolve to files in the repository', () => {
     const links = [...readme.matchAll(/\]\(\.\/([^)#?\s]+)\)/g)].map((m) => m[1]);
     assert(links.length > 0, 'no relative links found');
-    for (const file of [SOURCE_FILE, BOOKMARKLET_FILE, USERSCRIPT_FILE, 'LICENSE']) {
+    for (const file of [SOURCE_FILE, BOOKMARKLET_FILE, USERSCRIPT_FILE, GUIDE_FILE, 'LICENSE']) {
       assert(links.includes(file), `README.md does not link ./${file}`);
     }
     const broken = links.filter((file) => !existsSync(join(ROOT, file)));
@@ -5190,8 +5374,8 @@ async function main() {
   await check('README.md, PRIVACY.md and CHANGELOG.md describe the locked Auto-Open row, its setup guide and the presence signal', () => {
     for (const [file, required] of [
       ['README.md', ['`Requires Userscript`', '`Setup Guide ↗`', 'opens only when you tap it', 'one silent listener']],
-      ['PRIVACY.md', ['`Setup Guide ↗`', 'opens only when you tap it', pkg.homepage, 'one event listener', 'without a referrer']],
-      ['CHANGELOG.md', ['`Requires Userscript`', '`Setup Guide ↗`', '`Got it`', 'one silent event listener']]
+      ['PRIVACY.md', ['`Setup Guide ↗`', 'opens only when you tap it', `\`${GUIDE_URL}\``, "one event listener on the page's `document`", `\`${PING_EVENT}\``, `\`${PONG_EVENT}\``, 'without a referrer']],
+      ['CHANGELOG.md', ['`Requires Userscript`', '`Setup Guide ↗`', '`Got it`', 'one silent event listener', `](./${GUIDE_FILE})`, `\`${PING_EVENT}\``, `\`${PONG_EVENT}\``]]
     ]) {
       const text = read(file);
       const missing = required.filter((part) => !text.includes(part));

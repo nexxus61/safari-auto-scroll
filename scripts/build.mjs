@@ -151,7 +151,8 @@ function buildUserscript(source, version) {
   const storageKey = readConstant(source, 'STORAGE_KEY');
   const instanceKey = readConstant(source, 'INSTANCE_KEY');
   const hostTag = readConstant(source, 'HOST_TAG');
-  const presenceEvent = readConstant(source, 'PRESENCE_EVENT');
+  const pingEvent = readConstant(source, 'PING_EVENT');
+  const pongEvent = readConstant(source, 'PONG_EVENT');
   if (!/^[A-Za-z_$][\w$]*$/.test(instanceKey)) fail(`${SOURCE_FILE}: INSTANCE_KEY must be a plain identifier.`);
 
   let core = replaceOnce(source, LAUNCH_LINE, "$1const LAUNCH_MODE = 'auto';", "`const LAUNCH_MODE = 'manual';` line");
@@ -167,17 +168,22 @@ function buildUserscript(source, version) {
   'use strict';
 
   // ---- Presence signal (every page, also in standby) ----
-  // A toolbar opened by the Shortcut or the bookmarklet asks with this event whether the userscript is installed
-  // (hasUserscriptSupport in the core); cancelling it means yes. Events reach every JavaScript world, so it does not
-  // matter whether the extension runs this script in the page's world or in an isolated one.
-  // One listener on window: no DOM access, no elements, no styles, no storage, nothing that runs by itself.
+  // A toolbar opened by the Shortcut or the bookmarklet asks with a ping event whether the userscript is installed
+  // (hasUserscriptSupport in the core). The answer is given twice, and either one will do: the ping is cancelled, and a
+  // pong event is sent back before the ping returns. Both go through \`document\`, the one object that all JavaScript
+  // worlds of a page share, so it does not matter whether the extension runs this script in the page's world or in an
+  // isolated one, nor whether a cancelled event is seen as cancelled in the other world.
+  // One listener on document: no DOM changes, no elements, no styles, no storage, nothing that runs by itself.
   try {
-    window.addEventListener(${JSON.stringify(presenceEvent)}, (e) => e.preventDefault());
+    document.addEventListener(${JSON.stringify(pingEvent)}, (e) => {
+      e.preventDefault();
+      document.dispatchEvent(new Event(${JSON.stringify(pongEvent)}));
+    });
   } catch (_) {}
 
   // ---- Scenario A (whitelist): run only on sites where auto-open is enabled ----
   // Reads localStorage only. When auto-open is off, or storage is missing, blocked or invalid,
-  // this returns before touching the DOM: no Shadow DOM, no further event listeners, no mutations.
+  // this returns without touching the DOM: no Shadow DOM, no further event listeners, no mutations.
   // A record without a boolean \`hasCustomized\` is a v1.1 record, which never auto-opens.
   let autoOpen = false;
   try {
